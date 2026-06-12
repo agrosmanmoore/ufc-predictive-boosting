@@ -56,23 +56,25 @@ def temporal_split(df, eval_size=0.1, test_size=0.1, date_col="event_date", targ
             print(f"Train augmentado: {len(train):,} peleas")
         print(f"Eval cutoff: {pd.to_datetime(eval_date).date()}")
         print(f"Test cutoff: {pd.to_datetime(test_date).date()}")
-        print(f"Train: {len(train):,} peleas")
-        print(f"Eval:  {len(eval_):,} peleas  ({len(eval_)/n*100:.1f}%)")
-        print(f"Test:  {len(test):,} peleas  ({len(test)/n*100:.1f}%)")
+        print(f"Train:{len(train):,} peleas")
+        print(f"Eval: {len(eval_):,} peleas({len(eval_)/n*100:.1f}%)")
+        print(f"Test: {len(test):,} peleas({len(test)/n*100:.1f}%)")
 
-    return train, eval_, test
+    return to_features(train, eval_, test, date_col=date_col, target=target, drop_cols=drop_cols)
 
+DEFAULT_DROP = [
+    "event_date", "fighter_1_won", "fight_id", "event_id", "event_name",
+    "fighter_1_id", "fighter_2_id", "f1_name", "f2_name",
+    "f1_dob", "f2_dob", "f1_stance", "f2_stance",
+    "winner", "result", "result_details", "finish_round",
+    "finish_time", "total_fight_seconds",
+    "ko_win", "sub_win", "decision_win", "draw", "no_contest",
+    "referee", "event_city", "event_country",
+]
 
 def to_features(train, eval_, test, date_col="event_date", target="fighter_1_won", drop_cols=None):
-    default_drop = [
-        date_col, target, "fight_id", "event_id", "event_name",
-        "fighter_1_id", "fighter_2_id", "f1_name", "f2_name",
-        "f1_dob", "f2_dob", "f1_stance", "f2_stance",
-        "winner", "result", "result_details", "finish_round",
-        "finish_time", "total_fight_seconds",
-        "ko_win", "sub_win", "decision_win", "draw", "no_contest",
-        "referee", "event_city", "event_country",
-    ]
+
+    default_drop = DEFAULT_DROP
     drop_cols = list(set(default_drop + (drop_cols or [])))
     drop_cols = [c for c in drop_cols if c in train.columns]
     feature_cols = [c for c in train.columns if c not in drop_cols]
@@ -86,8 +88,6 @@ def to_features(train, eval_, test, date_col="event_date", target="fighter_1_won
 
     cat_cols = [c for c in feature_cols if X_train[c].dtype == "object"]
     if cat_cols:
-        if verbose:
-            print(f"Encoding categoricas: {cat_cols}")
         for col in cat_cols:
             ref = pd.get_dummies(X_train[col], prefix=col, drop_first=True).columns
             X_train = _encode_like(X_train, col, ref)
@@ -98,8 +98,6 @@ def to_features(train, eval_, test, date_col="event_date", target="fighter_1_won
     X_eval = X_eval.apply(pd.to_numeric, errors="coerce")
     X_test = X_test.apply(pd.to_numeric, errors="coerce")
 
-    if verbose:
-        print(f"Features: {X_train.shape[1]}")
     return X_train, X_eval, X_test, y_train, y_eval, y_test
 
 
@@ -212,7 +210,7 @@ def temporal_cv_folds(df, n_folds=4, test_size=0.1, date_col="event_date"):
 
 from concurrent.futures import ThreadPoolExecutor
 
-def tune_xgboost_cv(df, n_iter=40, n_folds=4, augment_train=True, seed=0, n_threads=8):
+def tune_xgboost_cv(df, n_iter=40, n_folds=4, augment_train=False, seed=0, n_threads=8):
     rng = np.random.default_rng(seed)
     space = {
         "max_depth": [2, 3, 4, 5, 6, 8, 10, 12, 14],
@@ -259,7 +257,7 @@ def tune_xgboost_cv(df, n_iter=40, n_folds=4, augment_train=True, seed=0, n_thre
 
     return pd.DataFrame(results).sort_values("acc_mean", ascending=False).reset_index(drop=True)
 
-def ablate_features_cv(df, configs, params, n_folds=4, augment_train=True, seed=0):
+def compare_features_cv(df, configs, params, n_folds=4, augment_train=False, seed=0):
     # compara sets de features con CV temporal y params fijos
     # configs es un dict nombre -> lista de columnas a dropear
     results = []

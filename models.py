@@ -77,6 +77,22 @@ class XGBoostModel:
         # tabla de accuracy vs coverage para distintos umbrales de confianza
         import pandas as pd
         return pd.DataFrame([self.score_selective(X, y, c) for c in confidences])
+    
+    def plot_selective_sweep(self, X, y, confidences=np.linspace(0.5, 0.9, 50)):
+        # grafico de accuracy vs coverage para distintos umbrales de confianza
+        sweep = self.selective_sweep(X, y, confidences)
+        fig, ax1 = plt.subplots(figsize=(8, 5))
+        ax1.plot(sweep["confidence"], sweep["accuracy"], marker="o", label="accuracy")
+        ax1.set_xlabel("confidence")
+        ax1.set_ylabel("accuracy")
+        ax1.set_ylim(0.5, 1.0)
+        ax2 = ax1.twinx()
+        ax2.plot(sweep["confidence"], sweep["coverage"], marker="o", color="orange", label="coverage")
+        ax2.set_ylabel("coverage")
+        ax2.set_ylim(0.0, 1.0)
+        plt.title("Selective Prediction Sweep")
+        fig.legend(loc="upper right", bbox_to_anchor=(0.85, 0.85))
+        plt.show()
 
     def evaluate_test(self):
         # una sola vez, al cerrar el proyecto
