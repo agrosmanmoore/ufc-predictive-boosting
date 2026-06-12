@@ -44,9 +44,9 @@ def temporal_split(df, eval_size=0.1, test_size=0.1, date_col="event_date", targ
     eval_date = df.iloc[eval_idx][date_col]
     test_date = df.iloc[test_idx][date_col]
 
-    train = df[df[date_col] < eval_date]
-    eval_ = df[(df[date_col] >= eval_date) & (df[date_col] < test_date)]
-    test = df[df[date_col] >= test_date]
+    train = df[df[date_col] < eval_date].reset_index(drop=True)
+    eval_ = df[(df[date_col] >= eval_date) & (df[date_col] < test_date)].reset_index(drop=True)
+    test = df[df[date_col] >= test_date].reset_index(drop=True)
 
     if augment_train:
         train = balance_dataset(train, target).sample(frac=1, random_state=0).reset_index(drop=True)
@@ -60,6 +60,10 @@ def temporal_split(df, eval_size=0.1, test_size=0.1, date_col="event_date", targ
         print(f"Eval:  {len(eval_):,} peleas  ({len(eval_)/n*100:.1f}%)")
         print(f"Test:  {len(test):,} peleas  ({len(test)/n*100:.1f}%)")
 
+    return train, eval_, test
+
+
+def to_features(train, eval_, test, date_col="event_date", target="fighter_1_won", drop_cols=None):
     default_drop = [
         date_col, target, "fight_id", "event_id", "event_name",
         "fighter_1_id", "fighter_2_id", "f1_name", "f2_name",
@@ -70,8 +74,8 @@ def temporal_split(df, eval_size=0.1, test_size=0.1, date_col="event_date", targ
         "referee", "event_city", "event_country",
     ]
     drop_cols = list(set(default_drop + (drop_cols or [])))
-    drop_cols = [c for c in drop_cols if c in df.columns]
-    feature_cols = [c for c in df.columns if c not in drop_cols]
+    drop_cols = [c for c in drop_cols if c in train.columns]
+    feature_cols = [c for c in train.columns if c not in drop_cols]
 
     X_train = train[feature_cols].copy()
     X_eval = eval_[feature_cols].copy()
