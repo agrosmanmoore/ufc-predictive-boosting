@@ -156,15 +156,14 @@ def build_rounds():
 def build_odds():
     log.info("=== build_odds ===")
     try:
-        from ufcscraper.odds_scraper.bfo_scraper import BestFightOddsScraper  # type: ignore
+        from bfo_windows import BFOScraperWindows
     except ImportError as e:
-        log.error(f"No se pudo importar BestFightOddsScraper: {e}")
+        log.error(f"No se pudo importar BFOScraperWindows: {e}")
         return pd.DataFrame()
 
     try:
-        sc = BestFightOddsScraper(data_folder=SCRAPED_DIR, n_sessions=1, delay=2.0)
-        sc.scrape_fighters()
-        sc.scrape_fights()
+        sc = BFOScraperWindows(data_folder=SCRAPED_DIR, n_sessions=3, delay=1.0)
+        sc.scrape_BFO_odds()
     except Exception as e:
         log.error(f"Error scrapeando odds: {e}")
         return pd.DataFrame()
@@ -189,7 +188,6 @@ def build_odds():
     df["implied_prob_close_mid"] = american_to_implied(df["closing_mid"])
 
     return _save(df, "odds.csv")
-
 
 def build_dataset():
     log.info("=== build_dataset ===")
@@ -249,7 +247,7 @@ def build_dataset():
     return _save(df, "dataset.csv")
 
 
-def build_all(include_odds=False):
+def build_all(include_odds=True):
     log.info("UFC Dataset Builder - build_all")
 
     results = {}
