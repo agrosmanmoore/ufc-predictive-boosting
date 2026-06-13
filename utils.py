@@ -141,19 +141,19 @@ def compare_boosting(X_train, X_eval, y_train, y_eval, seed=0):
 
 
 def plot_scores(results, label_col, title=""):
-    # barras de roc_auc por configuracion, separando por modelo si esa columna existe
+    # barras de accuracy por configuracion, separando por modelo si esa columna existe
     data = results.copy()
     if "model" in data.columns:
         data["name"] = data[label_col].astype(str) + " | " + data["model"].astype(str)
     else:
         data["name"] = data[label_col].astype(str)
-    data = data.sort_values("roc_auc")
+    data = data.sort_values("accuracy")
     fig, ax = plt.subplots(figsize=(8, max(3, 0.4 * len(data))))
-    ax.barh(data["name"], data["roc_auc"])
-    ax.set_xlim(0.5, max(0.75, float(data["roc_auc"].max()) + 0.03))
-    ax.set_xlabel("roc auc")
+    ax.barh(data["name"], data["accuracy"])
+    ax.set_xlim(0.5, max(0.75, float(data["accuracy"].max()) + 0.03))
+    ax.set_xlabel("accuracy")
     ax.set_title(title)
-    for i, v in enumerate(data["roc_auc"]):
+    for i, v in enumerate(data["accuracy"]):
         ax.text(v + 0.002, i, f"{v:.3f}", va="center", fontsize=8)
     plt.tight_layout()
     plt.show()
