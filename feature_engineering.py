@@ -1,5 +1,4 @@
 import unicodedata
-
 import numpy as np
 import pandas as pd
 
@@ -66,7 +65,6 @@ def _hist_before(long_df, fighter_id, date):
 
 def _per_fighter_features(df, long_df, compute):
     # itera peleas y lados, arma una fila por pelea y la mergea por fight_id
-    # compute recibe (row, side, fid, hist, fight) y escribe en row las features del lado
     rows = []
     for _, fight in df.iterrows():
         row = {"fight_id": fight["fight_id"]}
@@ -117,6 +115,74 @@ def add_physical_diff(df):
             pd.to_numeric(df[f"f1_{col}"], errors="coerce") -
             pd.to_numeric(df[f"f2_{col}"], errors="coerce")
         )
+    return df
+
+
+_DIVISION_LBS = {
+    "strawweight": 115, "flyweight": 125, "bantamweight": 135, "featherweight": 145,
+    "lightweight": 155, "welterweight": 170, "middleweight": 185,
+    "light heavyweight": 205, "heavyweight": 265,
+}
+
+
+def _division_limit(name):
+    # limite en libras de la division; light heavyweight antes que heavyweight por el substring
+    s = str(name).lower()
+    for key in ["light heavyweight", "heavyweight", "welterweight", "middleweight",
+                "featherweight", "bantamweight", "lightweight", "flyweight", "strawweight"]:
+        if key in s:
+            return _DIVISION_LBS[key]
+    return np.nan
+
+
+def add_frame_features(df, division_col="weight_class"):
+    # tamano del peleador relativo a su division: alto o largo para la categoria
+    # aproxima cuanto walking weight carga arriba del limite, proxy del cut
+    if division_col not in df.columns:
+        raise KeyError(f"no existe '{division_col}', pasa division_col con el nombre real")
+    recs = []
+    for side in ["f1", "f2"]:
+        sub = df[[division_col, f"{side}_height_cm", f"{side}_reach_cm"]].copy()
+        sub.columns = ["division", "height_cm", "reach_cm"]
+        recs.append(sub)
+    pool = pd.concat(recs, ignore_index=True)
+    pool["height_cm"] = pd.to_numeric(pool["height_cm"], errors="coerce")
+    pool["reach_cm"] = pd.to_numeric(pool["reach_cm"], errors="coerce")
+    ref = pool.groupby("division").agg(
+        h_mean=("height_cm", "mean"), h_std=("height_cm", "std"),
+        r_mean=("reach_cm", "mean"), r_std=("reach_cm", "std"),
+    )
+    ref["h_std"] = ref["h_std"].replace(0, np.nan)
+    ref["r_std"] = ref["r_std"].replace(0, np.nan)
+    for side in ["f1", "f2"]:
+        div = df[division_col]
+        h = pd.to_numeric(df[f"{side}_height_cm"], errors="coerce")
+        r = pd.to_numeric(df[f"{side}_reach_cm"], errors="coerce")
+        df[f"{side}_frame_height_z"] = (h - div.map(ref["h_mean"])) / div.map(ref["h_std"])
+        df[f"{side}_frame_reach_z"] = (r - div.map(ref["r_mean"])) / div.map(ref["r_std"])
+        df[f"{side}_frame_z"] = df[[f"{side}_frame_height_z", f"{side}_frame_reach_z"]].mean(axis=1)
+    return df
+
+
+def add_division_change(df, division_col="weight_class"):
+    # cambio de limite de division respecto a la pelea anterior, en libras
+    # negativo = bajo de categoria (cut mas grande), positivo = subio, nan = debut
+    if division_col not in df.columns:
+        raise KeyError(f"no existe '{division_col}', pasa division_col con el nombre real")
+    order = df.sort_values(["event_date", "fight_id"])
+    last = {}
+    res = {}
+    for _, row in order.iterrows():
+        lim = _division_limit(row[division_col])
+        pair = {}
+        for side, fid in [("f1", row["fighter_1_id"]), ("f2", row["fighter_2_id"])]:
+            prev = last.get(fid)
+            pair[side] = lim - prev if (prev is not None and pd.notna(lim)) else np.nan
+            if pd.notna(lim):
+                last[fid] = lim
+        res[row["fight_id"]] = pair
+    df["f1_division_change"] = df["fight_id"].map(lambda x: res.get(x, {}).get("f1", np.nan))
+    df["f2_division_change"] = df["fight_id"].map(lambda x: res.get(x, {}).get("f2", np.nan))
     return df
 
 
@@ -228,31 +294,28 @@ def _rating_agg(rounds_df):
     return {(r.fight_id, r.fighter_id): r for r in agg.itertuples(index=False)}
 
 
-def striking_outcome(stats, fight_id, a_id, b_id, kd_weight=20, w_head=1.0, w_body=0.7, w_leg=0.5, acc_floor=0.5):
-    sa = stats.get((fight_id, a_id))
-    sb = stats.get((fight_id, b_id))
-    if sa is None or sb is None:
-        return 0.5
-    score_a = _strike_score(sa, kd_weight, w_head, w_body, w_leg, acc_floor)
-    score_b = _strike_score(sb, kd_weight, w_head, w_body, w_leg, acc_floor)
-    total = score_a + score_b
-    if total == 0:
-        return 0.5
-    return score_a / total
-
-
-def _strike_score(s, kd_weight, w_head, w_body, w_leg, acc_floor):
-    # danio por golpes significativos conectados, ponderado por zona
+def striking_offense_outcome(stats, fight_id, fighter_id, total_fight_seconds,
+                             w_vol=0.55, w_acc=0.2, w_kd=0.25,
+                             w_head=1.0, w_body=0.7, w_leg=0.5,
+                             slpm_cap=7.0, kd_cap=2):
+    # produccion ofensiva de golpes en [0,1], analoga a grappling_outcome
+    # alimenta el cruce ataque de uno contra defensa del otro
+    s = stats.get((fight_id, fighter_id))
+    if s is None or not total_fight_seconds or total_fight_seconds <= 0:
+        return 0.0
+    minutes = total_fight_seconds / 60.0
     landed = w_head * s.head_succ + w_body * s.body_succ + w_leg * s.leg_succ
     att = s.head_att + s.body_att + s.leg_att
     succ = s.head_succ + s.body_succ + s.leg_succ
-    # accuracy modula entre acc_floor y 1, no anula el volumen del que presiona
+    vol = min((landed / minutes) / slpm_cap, 1.0) if minutes > 0 else 0.0
     acc = succ / att if att > 0 else 0.0
-    factor = acc_floor + (1 - acc_floor) * acc
-    return landed * factor + kd_weight * s.knockdowns
+    kd = min(s.knockdowns / kd_cap, 1.0)
+    return w_vol * vol + w_acc * acc + w_kd * kd
 
 
-def grappling_outcome(stats, fight_id, fighter_id, total_fight_seconds, w_ctrl=0.4, w_td=0.3, w_sub=0.15, w_rev=0.15, td_cap=3, sub_cap=2, rev_cap=2):
+def grappling_outcome(stats, fight_id, fighter_id, total_fight_seconds,
+                      w_ctrl=0.4, w_td=0.3, w_sub=0.15, w_rev=0.15,
+                      td_cap=3, sub_cap=2, rev_cap=2):
     s = stats.get((fight_id, fighter_id))
     if s is None or not total_fight_seconds or total_fight_seconds <= 0:
         return 0.0
@@ -267,94 +330,6 @@ def _decay(r, base, years, rate):
     # encoge el rating hacia base de forma lineal por anios sin pelear
     factor = max(0.0, 1.0 - rate * years)
     return base + (r - base) * factor
-
-
-def calculate_elo(df, rounds_df, type, k=32, base=1500, decay=0.0):
-    if type not in ["striking", "grappling"]:
-        raise ValueError("Tipo de ELO desconocido")
-
-    stats = _rating_agg(rounds_df)
-    df = df.sort_values(["event_date", "fight_id"]).reset_index(drop=True)
-    n = len(df)
-    last_date = {}
-
-    def _years_since(fid, date):
-        if fid not in last_date or pd.isna(date):
-            return 0.0
-        return (date - last_date[fid]).days / 365.25
-
-    if type == "striking":
-        rating = {}
-        f1_pre = np.empty(n)
-        f2_pre = np.empty(n)
-        for i in range(n):
-            row = df.iloc[i]
-            a = row["fighter_1_id"]
-            b = row["fighter_2_id"]
-            date = row["event_date"]
-            ra = rating.get(a, base)
-            rb = rating.get(b, base)
-            if decay > 0:
-                ra = _decay(ra, base, _years_since(a, date), decay)
-                rb = _decay(rb, base, _years_since(b, date), decay)
-            f1_pre[i] = ra
-            f2_pre[i] = rb
-
-            sa = striking_outcome(stats, row["fight_id"], a, b)
-            ea = 1 / (1 + 10 ** ((rb - ra) / 400))
-            rating[a] = ra + k * (sa - ea)
-            rating[b] = rb + k * ((1 - sa) - (1 - ea))
-            last_date[a] = date
-            last_date[b] = date
-
-        df["f1_striking_elo"] = f1_pre
-        df["f2_striking_elo"] = f2_pre
-        return df
-
-    off = {}
-    dfn = {}
-    f1_off_pre = np.empty(n)
-    f2_off_pre = np.empty(n)
-    f1_def_pre = np.empty(n)
-    f2_def_pre = np.empty(n)
-    for i in range(n):
-        row = df.iloc[i]
-        a = row["fighter_1_id"]
-        b = row["fighter_2_id"]
-        date = row["event_date"]
-        a_off = off.get(a, base)
-        b_off = off.get(b, base)
-        a_def = dfn.get(a, base)
-        b_def = dfn.get(b, base)
-        if decay > 0:
-            ya = _years_since(a, date)
-            yb = _years_since(b, date)
-            a_off = _decay(a_off, base, ya, decay)
-            a_def = _decay(a_def, base, ya, decay)
-            b_off = _decay(b_off, base, yb, decay)
-            b_def = _decay(b_def, base, yb, decay)
-        f1_off_pre[i] = a_off
-        f2_off_pre[i] = b_off
-        f1_def_pre[i] = a_def
-        f2_def_pre[i] = b_def
-
-        ga = grappling_outcome(stats, row["fight_id"], a, row["total_fight_seconds"])
-        gb = grappling_outcome(stats, row["fight_id"], b, row["total_fight_seconds"])
-
-        ea = 1 / (1 + 10 ** ((b_def - a_off) / 400))
-        off[a] = a_off + k * (ga - ea)
-        dfn[b] = b_def + k * (ea - ga)
-        eb = 1 / (1 + 10 ** ((a_def - b_off) / 400))
-        off[b] = b_off + k * (gb - eb)
-        dfn[a] = a_def + k * (eb - gb)
-        last_date[a] = date
-        last_date[b] = date
-
-    df["f1_off_grappling_elo"] = f1_off_pre
-    df["f2_off_grappling_elo"] = f2_off_pre
-    df["f1_def_grappling_elo"] = f1_def_pre
-    df["f2_def_grappling_elo"] = f2_def_pre
-    return df
 
 
 GLICKO_Q = np.log(10) / 400
@@ -382,94 +357,6 @@ def _glicko_update(r, rd, r_op, rd_op, s):
 def _glicko_inflate(rd, years, c=60.0, max_rd=350.0):
     # la incertidumbre crece con el tiempo inactivo
     return min(np.sqrt(rd ** 2 + c ** 2 * years), max_rd)
-
-
-def calculate_glicko(df, rounds_df, type, base=1500.0, base_rd=350.0, min_rd=30.0, c=60.0):
-    if type not in ["striking", "grappling"]:
-        raise ValueError("Tipo de Glicko desconocido")
-
-    stats = _rating_agg(rounds_df)
-    df = df.sort_values(["event_date", "fight_id"]).reset_index(drop=True)
-    n = len(df)
-    last_date = {}
-
-    def _inflated(d, fid, date):
-        r, rd = d.get(fid, (base, base_rd))
-        if fid in last_date and pd.notna(date):
-            years = (date - last_date[fid]).days / 365.25
-            rd = _glicko_inflate(rd, years, c)
-        return r, max(rd, min_rd)
-
-    if type == "striking":
-        state = {}
-        cols = {name: np.empty(n) for name in ["f1_r", "f2_r", "f1_rd", "f2_rd"]}
-        for i in range(n):
-            row = df.iloc[i]
-            a = row["fighter_1_id"]
-            b = row["fighter_2_id"]
-            date = row["event_date"]
-            ra, rda = _inflated(state, a, date)
-            rb, rdb = _inflated(state, b, date)
-            cols["f1_r"][i] = ra
-            cols["f2_r"][i] = rb
-            cols["f1_rd"][i] = rda
-            cols["f2_rd"][i] = rdb
-
-            sa = striking_outcome(stats, row["fight_id"], a, b)
-            state[a] = _glicko_update(ra, rda, rb, rdb, sa)
-            state[b] = _glicko_update(rb, rdb, ra, rda, 1.0 - sa)
-            last_date[a] = date
-            last_date[b] = date
-
-        df["f1_striking_glicko"] = cols["f1_r"]
-        df["f2_striking_glicko"] = cols["f2_r"]
-        df["f1_striking_glicko_rd"] = cols["f1_rd"]
-        df["f2_striking_glicko_rd"] = cols["f2_rd"]
-        return df
-
-    off = {}
-    dfn = {}
-    names = ["f1_off_r", "f2_off_r", "f1_off_rd", "f2_off_rd",
-             "f1_def_r", "f2_def_r", "f1_def_rd", "f2_def_rd"]
-    cols = {name: np.empty(n) for name in names}
-    for i in range(n):
-        row = df.iloc[i]
-        a = row["fighter_1_id"]
-        b = row["fighter_2_id"]
-        date = row["event_date"]
-        a_off, a_off_rd = _inflated(off, a, date)
-        b_off, b_off_rd = _inflated(off, b, date)
-        a_def, a_def_rd = _inflated(dfn, a, date)
-        b_def, b_def_rd = _inflated(dfn, b, date)
-        cols["f1_off_r"][i] = a_off
-        cols["f2_off_r"][i] = b_off
-        cols["f1_off_rd"][i] = a_off_rd
-        cols["f2_off_rd"][i] = b_off_rd
-        cols["f1_def_r"][i] = a_def
-        cols["f2_def_r"][i] = b_def
-        cols["f1_def_rd"][i] = a_def_rd
-        cols["f2_def_rd"][i] = b_def_rd
-
-        ga = grappling_outcome(stats, row["fight_id"], a, row["total_fight_seconds"])
-        gb = grappling_outcome(stats, row["fight_id"], b, row["total_fight_seconds"])
-
-        # el ataque de A se mide contra la defensa de B y viceversa
-        off[a] = _glicko_update(a_off, a_off_rd, b_def, b_def_rd, ga)
-        dfn[b] = _glicko_update(b_def, b_def_rd, a_off, a_off_rd, 1.0 - ga)
-        off[b] = _glicko_update(b_off, b_off_rd, a_def, a_def_rd, gb)
-        dfn[a] = _glicko_update(a_def, a_def_rd, b_off, b_off_rd, 1.0 - gb)
-        last_date[a] = date
-        last_date[b] = date
-
-    df["f1_off_grappling_glicko"] = cols["f1_off_r"]
-    df["f2_off_grappling_glicko"] = cols["f2_off_r"]
-    df["f1_off_grappling_glicko_rd"] = cols["f1_off_rd"]
-    df["f2_off_grappling_glicko_rd"] = cols["f2_off_rd"]
-    df["f1_def_grappling_glicko"] = cols["f1_def_r"]
-    df["f2_def_grappling_glicko"] = cols["f2_def_r"]
-    df["f1_def_grappling_glicko_rd"] = cols["f1_def_rd"]
-    df["f2_def_grappling_glicko_rd"] = cols["f2_def_rd"]
-    return df
 
 
 GLICKO2_SCALE = 173.7178
@@ -544,100 +431,6 @@ def _g2_inflate(rd, sigma, years, max_rd=350.0):
     return min(GLICKO2_SCALE * phi, max_rd)
 
 
-def calculate_glicko2(df, rounds_df, type, base=1500.0, base_rd=350.0, base_sigma=0.06, tau=0.5, min_rd=30.0):
-    if type not in ["striking", "grappling"]:
-        raise ValueError("Tipo de Glicko desconocido")
-
-    stats = _rating_agg(rounds_df)
-    df = df.sort_values(["event_date", "fight_id"]).reset_index(drop=True)
-    n = len(df)
-    last_date = {}
-
-    def _inflated(state, fid, date):
-        r, rd, sg = state.get(fid, (base, base_rd, base_sigma))
-        if fid in last_date and pd.notna(date):
-            years = (date - last_date[fid]).days / 365.25
-            rd = _g2_inflate(rd, sg, years)
-        return r, max(rd, min_rd), sg
-
-    if type == "striking":
-        state = {}
-        cols = {name: np.empty(n) for name in ["f1_r", "f2_r", "f1_rd", "f2_rd", "f1_sg", "f2_sg"]}
-        for i in range(n):
-            row = df.iloc[i]
-            a = row["fighter_1_id"]
-            b = row["fighter_2_id"]
-            date = row["event_date"]
-            ra, rda, sga = _inflated(state, a, date)
-            rb, rdb, sgb = _inflated(state, b, date)
-            cols["f1_r"][i] = ra
-            cols["f2_r"][i] = rb
-            cols["f1_rd"][i] = rda
-            cols["f2_rd"][i] = rdb
-            cols["f1_sg"][i] = sga
-            cols["f2_sg"][i] = sgb
-
-            sa = striking_outcome(stats, row["fight_id"], a, b)
-            state[a] = _g2_update(ra, rda, sga, rb, rdb, sa, tau)
-            state[b] = _g2_update(rb, rdb, sgb, ra, rda, 1.0 - sa, tau)
-            last_date[a] = date
-            last_date[b] = date
-
-        df["f1_striking_glicko2"] = cols["f1_r"]
-        df["f2_striking_glicko2"] = cols["f2_r"]
-        df["f1_striking_glicko2_rd"] = cols["f1_rd"]
-        df["f2_striking_glicko2_rd"] = cols["f2_rd"]
-        df["f1_striking_glicko2_vol"] = cols["f1_sg"]
-        df["f2_striking_glicko2_vol"] = cols["f2_sg"]
-        return df
-
-    off = {}
-    dfn = {}
-    names = ["f1_off_r", "f2_off_r", "f1_off_rd", "f2_off_rd", "f1_off_sg", "f2_off_sg",
-             "f1_def_r", "f2_def_r", "f1_def_rd", "f2_def_rd", "f1_def_sg", "f2_def_sg"]
-    cols = {name: np.empty(n) for name in names}
-    for i in range(n):
-        row = df.iloc[i]
-        a = row["fighter_1_id"]
-        b = row["fighter_2_id"]
-        date = row["event_date"]
-        a_off, a_off_rd, a_off_sg = _inflated(off, a, date)
-        b_off, b_off_rd, b_off_sg = _inflated(off, b, date)
-        a_def, a_def_rd, a_def_sg = _inflated(dfn, a, date)
-        b_def, b_def_rd, b_def_sg = _inflated(dfn, b, date)
-        for name, val in [("f1_off_r", a_off), ("f2_off_r", b_off),
-                          ("f1_off_rd", a_off_rd), ("f2_off_rd", b_off_rd),
-                          ("f1_off_sg", a_off_sg), ("f2_off_sg", b_off_sg),
-                          ("f1_def_r", a_def), ("f2_def_r", b_def),
-                          ("f1_def_rd", a_def_rd), ("f2_def_rd", b_def_rd),
-                          ("f1_def_sg", a_def_sg), ("f2_def_sg", b_def_sg)]:
-            cols[name][i] = val
-
-        ga = grappling_outcome(stats, row["fight_id"], a, row["total_fight_seconds"])
-        gb = grappling_outcome(stats, row["fight_id"], b, row["total_fight_seconds"])
-
-        off[a] = _g2_update(a_off, a_off_rd, a_off_sg, b_def, b_def_rd, ga, tau)
-        dfn[b] = _g2_update(b_def, b_def_rd, b_def_sg, a_off, a_off_rd, 1.0 - ga, tau)
-        off[b] = _g2_update(b_off, b_off_rd, b_off_sg, a_def, a_def_rd, gb, tau)
-        dfn[a] = _g2_update(a_def, a_def_rd, a_def_sg, b_off, b_off_rd, 1.0 - gb, tau)
-        last_date[a] = date
-        last_date[b] = date
-
-    df["f1_off_grappling_glicko2"] = cols["f1_off_r"]
-    df["f2_off_grappling_glicko2"] = cols["f2_off_r"]
-    df["f1_off_grappling_glicko2_rd"] = cols["f1_off_rd"]
-    df["f2_off_grappling_glicko2_rd"] = cols["f2_off_rd"]
-    df["f1_off_grappling_glicko2_vol"] = cols["f1_off_sg"]
-    df["f2_off_grappling_glicko2_vol"] = cols["f2_off_sg"]
-    df["f1_def_grappling_glicko2"] = cols["f1_def_r"]
-    df["f2_def_grappling_glicko2"] = cols["f2_def_r"]
-    df["f1_def_grappling_glicko2_rd"] = cols["f1_def_rd"]
-    df["f2_def_grappling_glicko2_rd"] = cols["f2_def_rd"]
-    df["f1_def_grappling_glicko2_vol"] = cols["f1_def_sg"]
-    df["f2_def_grappling_glicko2_vol"] = cols["f2_def_sg"]
-    return df
-
-
 def _endurance_stats(rounds_df):
     # por pelea-peleador: output por round (para decaimiento) y knockdowns propinados
     detail = {}
@@ -650,7 +443,8 @@ def _endurance_stats(rounds_df):
     return detail
 
 
-def _endurance_score(rounds_own, kd_suffered, finished, ko_loss, total_fight_seconds, num_rounds, w_surv=0.35, w_ret=0.25, w_ko=0.25, w_kd=0.15):
+def _endurance_score(rounds_own, kd_suffered, finished, ko_loss, total_fight_seconds, num_rounds,
+                     w_surv=0.35, w_ret=0.25, w_ko=0.25, w_kd=0.15):
     scheduled = (num_rounds if num_rounds and num_rounds > 0 else 3) * 300.0
 
     if finished and total_fight_seconds and total_fight_seconds > 0:
@@ -698,71 +492,153 @@ def endurance_outcome(detail, row, a, b):
     return score_a / total
 
 
-def calculate_endurance(df, rounds_df, system="elo", k=32, base=1500.0, base_rd=350.0, base_sigma=0.06, tau=0.5, min_rd=30.0, c=60.0):
-    if system not in ["elo", "glicko", "glicko2"]:
-        raise ValueError("Sistema desconocido")
+def _rating_system(system, k=32, base=1500.0, decay=0.0, base_rd=350.0,
+                   base_sigma=0.06, tau=0.5, min_rd=30.0, c=60.0):
+    # encapsula init, inflado por inactividad y update de cada sistema
+    # asi el motor de calculo es uno solo para elo, glicko y glicko2
+    if system == "elo":
+        return {
+            "suffix": "elo", "extras": [],
+            "new": lambda: (base,),
+            "inflate": lambda st, yrs: (_decay(st[0], base, yrs, decay),) if decay > 0 else st,
+            "play": lambda st, opp, s: (st[0] + k * (s - 1.0 / (1.0 + 10 ** ((opp[0] - st[0]) / 400.0))),),
+            "point": lambda st: st[0],
+            "vals": lambda st: {},
+        }
+    if system == "glicko":
+        return {
+            "suffix": "glicko", "extras": ["rd"],
+            "new": lambda: (base, base_rd),
+            "inflate": lambda st, yrs: (st[0], max(_glicko_inflate(st[1], yrs, c), min_rd)),
+            "play": lambda st, opp, s: _glicko_update(st[0], st[1], opp[0], opp[1], s),
+            "point": lambda st: st[0],
+            "vals": lambda st: {"rd": st[1]},
+        }
+    if system == "glicko2":
+        return {
+            "suffix": "glicko2", "extras": ["rd", "vol"],
+            "new": lambda: (base, base_rd, base_sigma),
+            "inflate": lambda st, yrs: (st[0], max(_g2_inflate(st[1], st[2], yrs), min_rd), st[2]),
+            "play": lambda st, opp, s: _g2_update(st[0], st[1], st[2], opp[0], opp[1], s, tau),
+            "point": lambda st: st[0],
+            "vals": lambda st: {"rd": st[1], "vol": st[2]},
+        }
+    raise ValueError("Sistema desconocido")
 
-    detail = _endurance_stats(rounds_df)
+
+def _matchup_dim(name, outcome):
+    # ataque de uno contra defensa del otro; outcome devuelve (off_a, off_b) en [0,1]
+    return {"name": name, "kind": "matchup", "outcome": outcome}
+
+
+def _versus_dim(name, outcome):
+    # cabeza a cabeza; outcome devuelve el share de a en [0,1]
+    return {"name": name, "kind": "versus", "outcome": outcome}
+
+
+def _compute_ratings(df, dims, sys):
+    suffix = sys["suffix"]
+    extras = sys["extras"]
     df = df.sort_values(["event_date", "fight_id"]).reset_index(drop=True)
     n = len(df)
     last_date = {}
-    state = {}
+    out = {}
 
-    f1_r = np.empty(n)
-    f2_r = np.empty(n)
-    f1_rd = np.empty(n)
-    f2_rd = np.empty(n)
+    def col(side, name, role):
+        base = f"{role}_{name}" if role else name
+        return f"{side}_{base}_{suffix}"
 
-    def _pre(fid, date):
-        if system == "elo":
-            return state.get(fid, base), None, None
-        if system == "glicko":
-            r, rd = state.get(fid, (base, base_rd))
-            if fid in last_date and pd.notna(date):
-                years = (date - last_date[fid]).days / 365.25
-                rd = _glicko_inflate(rd, years, c)
-            return r, max(rd, min_rd), None
-        r, rd, sg = state.get(fid, (base, base_rd, base_sigma))
-        if fid in last_date and pd.notna(date):
-            years = (date - last_date[fid]).days / 365.25
-            rd = _g2_inflate(rd, sg, years)
-        return r, max(rd, min_rd), sg
+    for d in dims:
+        d["roles"] = ["off", "def"] if d["kind"] == "matchup" else [""]
+        d["store"] = {role: {} for role in d["roles"]}
+        for role in d["roles"]:
+            for side in ["f1", "f2"]:
+                out[col(side, d["name"], role)] = np.empty(n)
+                for ex in extras:
+                    out[f"{col(side, d['name'], role)}_{ex}"] = np.empty(n)
+
+    def pre(store, fid, date):
+        st = store.get(fid) or sys["new"]()
+        years = (date - last_date[fid]).days / 365.25 if fid in last_date and pd.notna(date) else 0.0
+        return sys["inflate"](st, years)
+
+    def record(side, name, role, i, st):
+        out[col(side, name, role)][i] = sys["point"](st)
+        for ex, v in sys["vals"](st).items():
+            out[f"{col(side, name, role)}_{ex}"][i] = v
 
     for i in range(n):
         row = df.iloc[i]
         a = row["fighter_1_id"]
         b = row["fighter_2_id"]
         date = row["event_date"]
-        ra, rda, sga = _pre(a, date)
-        rb, rdb, sgb = _pre(b, date)
-        f1_r[i] = ra
-        f2_r[i] = rb
-        f1_rd[i] = rda if rda is not None else 0.0
-        f2_rd[i] = rdb if rdb is not None else 0.0
-
-        sa = endurance_outcome(detail, row, a, b)
-
-        if system == "elo":
-            ea = 1 / (1 + 10 ** ((rb - ra) / 400))
-            state[a] = ra + k * (sa - ea)
-            state[b] = rb + k * ((1 - sa) - (1 - ea))
-        elif system == "glicko":
-            state[a] = _glicko_update(ra, rda, rb, rdb, sa)
-            state[b] = _glicko_update(rb, rdb, ra, rda, 1.0 - sa)
-        else:
-            state[a] = _g2_update(ra, rda, sga, rb, rdb, sa, tau)
-            state[b] = _g2_update(rb, rdb, sgb, ra, rda, 1.0 - sa, tau)
-
+        for d in dims:
+            name = d["name"]
+            if d["kind"] == "matchup":
+                a_off = pre(d["store"]["off"], a, date)
+                a_def = pre(d["store"]["def"], a, date)
+                b_off = pre(d["store"]["off"], b, date)
+                b_def = pre(d["store"]["def"], b, date)
+                record("f1", name, "off", i, a_off)
+                record("f1", name, "def", i, a_def)
+                record("f2", name, "off", i, b_off)
+                record("f2", name, "def", i, b_def)
+                oa, ob = d["outcome"](row, a, b)
+                d["store"]["off"][a] = sys["play"](a_off, b_def, oa)
+                d["store"]["def"][b] = sys["play"](b_def, a_off, 1.0 - oa)
+                d["store"]["off"][b] = sys["play"](b_off, a_def, ob)
+                d["store"]["def"][a] = sys["play"](a_def, b_off, 1.0 - ob)
+            else:
+                a_st = pre(d["store"][""], a, date)
+                b_st = pre(d["store"][""], b, date)
+                record("f1", name, "", i, a_st)
+                record("f2", name, "", i, b_st)
+                sa = d["outcome"](row, a, b)
+                d["store"][""][a] = sys["play"](a_st, b_st, sa)
+                d["store"][""][b] = sys["play"](b_st, a_st, 1.0 - sa)
         last_date[a] = date
         last_date[b] = date
 
-    suffix = {"elo": "endurance_elo", "glicko": "endurance_glicko", "glicko2": "endurance_glicko2"}[system]
-    df[f"f1_{suffix}"] = f1_r
-    df[f"f2_{suffix}"] = f2_r
-    if system != "elo":
-        df[f"f1_{suffix}_rd"] = f1_rd
-        df[f"f2_{suffix}_rd"] = f2_rd
+    for name, arr in out.items():
+        df[name] = arr
     return df
+
+
+def add_ratings(df, rounds_df, system):
+    # striking off/def, grappling off/def y endurance de un sistema en una sola pasada
+    if system not in ("elo", "glicko", "glicko2"):
+        raise ValueError("Sistema desconocido")
+    stats = _rating_agg(rounds_df)
+    detail = _endurance_stats(rounds_df)
+    dims = [
+        _matchup_dim("striking", lambda row, a, b: (
+            striking_offense_outcome(stats, row["fight_id"], a, row["total_fight_seconds"]),
+            striking_offense_outcome(stats, row["fight_id"], b, row["total_fight_seconds"]),
+        )),
+        _matchup_dim("grappling", lambda row, a, b: (
+            grappling_outcome(stats, row["fight_id"], a, row["total_fight_seconds"]),
+            grappling_outcome(stats, row["fight_id"], b, row["total_fight_seconds"]),
+        )),
+        _versus_dim("endurance", lambda row, a, b: endurance_outcome(detail, row, a, b)),
+    ]
+    return _compute_ratings(df, dims, _rating_system(system))
+
+
+def add_all_ratings(df, rounds_df, systems=("elo", "glicko", "glicko2")):
+    for system in systems:
+        df = add_ratings(df, rounds_df, system)
+    return df
+
+
+def rating_cols(df, system):
+    # todas las columnas (f1, f2 y diff) que pertenecen a un sistema de rating
+    if system == "elo":
+        return [c for c in df.columns if "_elo" in c]
+    if system == "glicko":
+        return [c for c in df.columns if "glicko" in c and "glicko2" not in c]
+    if system == "glicko2":
+        return [c for c in df.columns if "glicko2" in c]
+    raise ValueError("Sistema desconocido")
 
 
 def _norm_name(s):
@@ -809,32 +685,6 @@ def add_diffs(df, features=None):
             )
     return df
 
-def add_ratings(df, rounds_df, system):
-    # agrega los 4 ratings de un sistema: striking, grappling ofensivo, grappling defensivo y endurance
-    if system not in ["elo", "glicko", "glicko2"]:
-        raise ValueError("Sistema desconocido")
-    calc = {"elo": calculate_elo, "glicko": calculate_glicko, "glicko2": calculate_glicko2}[system]
-    df = calc(df, rounds_df, "striking")
-    df = calc(df, rounds_df, "grappling")
-    df = calculate_endurance(df, rounds_df, system)
-    return df
-
-def add_all_ratings(df, rounds_df, systems=("elo", "glicko", "glicko2")):
-    for system in systems:
-        df = add_ratings(df, rounds_df, system)
-    return df
-
-def rating_cols(df, system):
-    # devuelve todas las columnas (f1, f2 y diff) que pertenecen a un sistema de rating
-    if system == "elo":
-        return [c for c in df.columns if "_elo" in c]
-    if system == "glicko":
-        return [c for c in df.columns if "glicko" in c and "glicko2" not in c]
-    if system == "glicko2":
-        return [c for c in df.columns if "glicko2" in c]
-    raise ValueError("Sistema desconocido")
-
-# pegar estas dos funciones en feature_engineering.py
 
 def add_matchup_features(df):
     # interacciones ofensiva de uno contra defensa del otro, que los diffs no capturan
@@ -871,13 +721,13 @@ def add_matchup_features(df):
     print(f"add_matchup_features: {len(created)} columnas creadas: {created}")
     return df
 
+
 def drop_redundant_raw(df):
     # elimina los pares f1_/f2_ cuyo diff ya existe, el diff captura la comparacion
-    # se conservan las columnas que llevan informacion de nivel absoluto:
-    # experiencia total, incertidumbre de rating (_rd), volatilidad (_vol),
-    # odds y los matchups (su valor absoluto significa algo, no solo la resta)
+    # se conservan las columnas con informacion de nivel absoluto: experiencia total,
+    # incertidumbre (_rd), volatilidad (_vol), odds, matchups, frame y cambio de division
     keep = ("total_fights_before", "_rd", "_vol", "prob_open", "prob_close",
-            "exp_strikes", "exp_td", "grap_matchup")
+            "exp_strikes", "exp_td", "grap_matchup", "frame", "division_change")
     drop = []
     for col in df.columns:
         if not col.startswith("diff_"):
