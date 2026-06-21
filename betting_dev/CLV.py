@@ -192,3 +192,121 @@ def plot_clv(bets, seed=0, title="Distribucion de CLV (apertura vs cierre)"):
     plt.tight_layout(); plt.show()
     return fig, s
  
+
+
+
+
+
+
+
+
+
+
+def _universe(X, overround_max=1.20, min_prior_fights=0):
+    """Peleas elegibles: pasan el filtro de overround y madurez pero SIN filtro de EV.
+    Son todas las que el modelo *podria* apostar, independientemente de su prediccion."""
+    ip1o = X["f1_implied_prob_open"].to_numpy()
+    ip2o = X["f2_implied_prob_open"].to_numpy()
+    ip1c = X["f1_implied_prob_close"].to_numpy()
+    ip2c = X["f2_implied_prob_close"].to_numpy()
+    q1o  = X["f1_market_prob_open"].to_numpy()
+    q2o  = X["f2_market_prob_open"].to_numpy()
+    q1c  = X["f1_market_prob_close"].to_numpy()
+    q2c  = X["f2_market_prob_close"].to_numpy()
+    over = ip1o + ip2o
+    ok = (np.isfinite(ip1o) & np.isfinite(ip2o) & (ip1o > 0) & (ip2o > 0)
+          & (over >= 1.0) & (over <= overround_max)
+          & np.isfinite(ip1c) & np.isfinite(ip2c) & (ip1c > 0) & (ip2c > 0))
+    if min_prior_fights > 0 and "f1_total_fights_before" in X.columns:
+        mp = np.minimum(X["f1_total_fights_before"].to_numpy(),
+                        X["f2_total_fights_before"].to_numpy())
+        ok = ok & np.isfinite(mp) & (mp >= min_prior_fights)
+    rows = []
+    for i in np.where(ok)[0]:
+        for side, ip_o, ip_c, q_o, q_c in [
+            ("f1", ip1o[i], ip1c[i], q1o[i], q1c[i]),
+            ("f2", ip2o[i], ip2c[i], q2o[i], q2c[i]),
+        ]:
+            rows.append({
+                "side": side,
+                "ip_open": ip_o, "ip_close": ip_c,
+                "q_open": q_o, "q_close": q_c,
+                "is_underdog": ip_o < 0.5,
+                "beat_close": bool(ip_o < ip_c),   # cuota apertura > cuota cierre
+                "clv_prob": q_c - q_o,
+            })
+    return pd.DataFrame(rows)
+ 
+ 
+def _binomial_lift_test(k1, n1, k2, n2):
+    """Compara dos proporciones (modelo vs baseline) con test chi2 de independencia.
+    Devuelve p-valor y si es significativo al 5%."""
+    if n1 == 0 or n2 == 0:
+        return float("nan"), False
+    tabla = np.array([[k1, n1 - k1], [k2, n2 - k2]])
+    _, p, _, _ = stats.chi2_contingency(tabla, correction=False)
+    return float(f"{p:.2e}"), bool(p < 0.05)
+ 
+ 
+def baseline_vs_model(bets, X, overround_max=1.20, min_prior_fights=0, seed=0):
+    """Compara beat_close y clv_prob del universo elegible vs las apuestas del modelo.
+    `bets` es el DataFrame que devuelve bet_table (m6_clv.py).
+    Devuelve una tabla con una fila por grupo (global / favorito / underdog)."""
+    univ = _universe(X, overround_max=overround_max, min_prior_fights=min_prior_fights)
+    rows = []
+    for label, mask_u, mask_m in [
+        ("global",   np.ones(len(univ), dtype=bool),  np.ones(len(bets), dtype=bool)),
+        ("favorito", ~univ["is_underdog"],             ~bets["is_underdog"]),
+        ("underdog",  univ["is_underdog"],              bets["is_underdog"]),
+    ]:
+        u = univ[mask_u]; m = bets[mask_m]
+        k_u = int(u["beat_close"].sum()); n_u = len(u)
+        k_m = int(m["beat_close"].sum()); n_m = len(m)
+        bc_u = round(k_u / n_u, 4) if n_u > 0 else float("nan")
+        bc_m = round(k_m / n_m, 4) if n_m > 0 else float("nan")
+        lift  = round(bc_m - bc_u, 4) if n_u > 0 and n_m > 0 else float("nan")
+        p_lift, sig = _binomial_lift_test(k_m, n_m, k_u, n_u)
+ 
+        # clv_prob medio de cada grupo (bootstrap del lift)
+        cp_u = float(u["clv_prob"].mean()) if n_u > 0 else float("nan")
+        cp_m = float(m["clv_prob"].mean()) if n_m > 0 else float("nan")
+        cp_lift = round(cp_m - cp_u, 4) if n_u > 0 and n_m > 0 else float("nan")
+ 
+        rows.append({
+            "grupo": label,
+            "n_baseline": n_u, "bc_baseline": bc_u,
+            "n_modelo":   n_m, "bc_modelo":   bc_m,
+            "lift": lift, "p_lift": p_lift, "sig": "SÍ" if sig else "no",
+            "cp_baseline": round(cp_u, 4), "cp_modelo": round(cp_m, 4),
+            "cp_lift": cp_lift,
+        })
+    return pd.DataFrame(rows)
+ 
+ 
+def print_verdict(res):
+    """Imprime la tabla y el veredicto en lenguaje llano."""
+    cols_show = ["grupo","n_baseline","bc_baseline","n_modelo","bc_modelo","lift","p_lift","sig"]
+    print("=== beat_close: baseline vs modelo ===")
+    print(res[cols_show].to_string(index=False))
+    print("\n=== clv_prob medio: baseline vs modelo ===")
+    cols_cp = ["grupo","cp_baseline","cp_modelo","cp_lift"]
+    print(res[cols_cp].to_string(index=False))
+    print("\n=== veredicto por grupo ===")
+    for _, row in res.iterrows():
+        g = row["grupo"]
+        lift = row["lift"]
+        sig  = row["sig"]
+        bc_b = row["bc_baseline"]
+        bc_m = row["bc_modelo"]
+        if sig == "SÍ" and lift > 0:
+            msg = (f"  [{g}] LIFT GENUINO: el modelo ({bc_m:.1%}) supera al baseline "
+                   f"({bc_b:.1%}) por {lift*100:.1f}pp (p={row['p_lift']}) -> edge real del modelo")
+        elif sig == "SÍ" and lift < 0:
+            msg = (f"  [{g}] el modelo ({bc_m:.1%}) queda DEBAJO del baseline "
+                   f"({bc_b:.1%}) (p={row['p_lift']}) -> seleccion peor que al azar")
+        else:
+            msg = (f"  [{g}] lift {lift*100:+.1f}pp (baseline {bc_b:.1%} vs modelo {bc_m:.1%}) "
+                   f"-> no distinguible: el modelo no agrega ni quita vs baseline")
+        print(msg)
+ 
+ 

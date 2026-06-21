@@ -1,0 +1,22 @@
+{
+  "run_id": "20260620_181638_glicko_con_odds",
+  "timestamp": "20260620_181638",
+  "label": "glicko_con_odds",
+  "model_type": "XGBoostModel",
+  "eval_set": "val",
+  "n_features": 102,
+  "accuracy": 0.67431,
+  "roc_auc": 0.7248,
+  "brier": 0.21688,
+  "log_loss": 0.62453,
+  "ece": 0.07145,
+  "params": "{\"colsample_bytree\": 0.6, \"gamma\": 2.0, \"learning_rate\": 0.1, \"max_depth\": 4, \"min_child_weight\": 20, \"reg_alpha\": 0.1, \"reg_lambda\": 5.0, \"subsample\": 0.8}",
+  "split_config": "{\"augment_train\": true, \"seed\": 67, \"test_size\": 0.1}",
+  "train_hash": "ede3c992f80c",
+  "train_shape": "13790x102",
+  "val_hash": "ccf0d7f97210",
+  "val_shape": "872x102",
+  "test_hash": "beba14115021",
+  "test_shape": "868x102",
+  "model_path": "model_runs\\20260620_181638_glicko_con_odds\\model.joblib"
+}
