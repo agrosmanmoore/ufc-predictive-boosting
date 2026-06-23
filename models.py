@@ -3,17 +3,7 @@ import matplotlib.pyplot as plt
 from xgboost import XGBClassifier
 from sklearn.metrics import accuracy_score, roc_auc_score
 
-XGB_TUNED = {
-    "max_depth": 6,
-    "learning_rate": 0.02,
-    "min_child_weight": 20,
-    "subsample": 0.9,
-    "colsample_bytree": 0.4,
-    "gamma": 0,
-    "reg_alpha": 0,
-    "reg_lambda": 1.0,
-}
-
+XGB_TUNED = {'max_depth': 4, 'learning_rate': 0.1, 'min_child_weight': 20, 'subsample': 0.8, 'colsample_bytree': 0.6, 'gamma': 2.0, 'reg_alpha': 0.1, 'reg_lambda': 5.0}
 
 class XGBoostModel:
     # entrena un xgboost con early stopping sobre val y guarda el historial de metricas

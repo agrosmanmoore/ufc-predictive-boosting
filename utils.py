@@ -235,7 +235,7 @@ def tune_xgboost_cv(df, n_iter=40, n_folds=4, augment_train=False, seed=0, n_thr
             model = XGBClassifier(
                 n_estimators=2000,
                 early_stopping_rounds=100,
-                eval_metric="logloss",
+                eval_metric="error",
                 random_state=seed,
                 n_jobs=1,
                 **params,
