@@ -1,10 +1,16 @@
-# betting.py
+# betting/
 # analisis de valor para apuestas de ufc. el modelo predice P(gana f1) SIN ver odds;
 # las odds se usan solo afuera como payout y como referencia de mercado para detectar valor.
-# un solo archivo, ordenado por como se lee el analisis: seleccion -> bootstrap ->
+# todo vive en un solo modulo, ordenado por como se lee el analisis: seleccion -> bootstrap ->
 # eleccion de estrategia -> clv -> baseline -> walk-forward -> robustez -> graficos.
+#
+# se llama "betting" (carpeta) y no "apuestas.py" (como en la version anterior, de proposito):
+# se verifico que no hay un paquete "betting" de pypi instalado en el entorno del proyecto,
+# asi que no hay colision de import.
 
 import itertools
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -112,11 +118,12 @@ def bootstrap_iid(profit_placed, B=2000, seed=SEED):
     return float(np.percentile(s, 2.5)), float(x.sum()), float(np.percentile(s, 97.5))
 
 
-def bootstrap_block(profit_placed, block_len=None, B=2000, seed=SEED):
+def bootstrap_block(profit_placed, block_len=None, B=2000, seed=SEED, ci=95):
     # moving-block bootstrap circular: remuestrea tramos contiguos en vez de
     # apuestas sueltas, asi conserva la autocorrelacion temporal de las ganancias.
     # block_len por defecto ~ n**(1/3) (regla habitual). respeta el orden cronologico
     # de profit_placed (las apuestas vienen ordenadas por fecha).
+    # ci: nivel de confianza del intervalo devuelto (95 -> percentiles 2.5/97.5).
     x = np.asarray(profit_placed, float)
     n = len(x)
     if n == 0:
@@ -132,7 +139,8 @@ def bootstrap_block(profit_placed, block_len=None, B=2000, seed=SEED):
         starts = rng.integers(0, n, size=n_blocks)
         idx = (starts[:, None] + np.arange(block_len)[None, :]).ravel()[:n]
         sums[j] = xc[idx].sum()
-    return float(np.percentile(sums, 2.5)), float(x.sum()), float(np.percentile(sums, 97.5))
+    lo_pct, hi_pct = (100 - ci) / 2, 100 - (100 - ci) / 2
+    return float(np.percentile(sums, lo_pct)), float(x.sum()), float(np.percentile(sums, hi_pct))
 
 
 def bootstrap_event(profit_placed, event_ids, B=2000, seed=SEED):
@@ -662,6 +670,41 @@ def seed_stability(df, train_predict_fn, feats, best, walk_forward_predict, run_
     return pd.DataFrame(rows)
 
 
+def _run_one_seed(args):
+    # worker de un seed para seed_stability_par. usa bootstrap_block (no lo reimplementa)
+    # para el IC del pnl, igual que run_pnl con boot="block".
+    df_wf, train_predict_fn, wf_feats, best, n_blocks, sd, ci, y_col = args
+    oos = walk_forward_predict(df_wf, train_predict_fn, wf_feats,
+                               n_blocks=n_blocks, seed=sd, verbose=False)
+    p = oos["p_oos"].to_numpy()
+    y = oos[y_col].to_numpy()
+    placed, st, profit = run_strategy(p, oos, y, line=best["line"], edge=float(best["edge"]),
+                                      stake=best["stake"], min_prior_fights=int(best["min_hist"]))
+    pr = profit[placed]
+    if len(pr) == 0:
+        return {"seed": sd, "bets": 0, "pnl": 0.0, "ic_lo": 0.0, "ic_hi": 0.0, "veredicto": "sin apuestas"}
+    lo, mid, hi = bootstrap_block(pr, seed=SEED, ci=ci)
+    return {"seed": sd, "bets": int(len(pr)), "pnl": round(mid, 2),
+            "ic_lo": round(lo, 2), "ic_hi": round(hi, 2), "veredicto": verdict(lo, hi)}
+
+
+def seed_stability_par(df_wf, train_predict_fn, wf_feats, best, seeds,
+                       n_blocks=5, ci=95, max_workers=4, y_col="fighter_1_won"):
+    # version paralelizada (threads) de seed_stability: reentrena con varias semillas
+    # a la vez en vez de una por una. para datasets/modelos donde cada walk-forward
+    # tarda minutos, esto hace practico correr muchas mas semillas (ver seeds_100 en
+    # el notebook). usa bootstrap_block para el IC, igual que el resto del modulo.
+    args = [(df_wf, train_predict_fn, wf_feats, best, n_blocks, int(s), ci, y_col) for s in seeds]
+    rows = []
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = {ex.submit(_run_one_seed, a): a[5] for a in args}
+        for i, fut in enumerate(as_completed(futs), 1):
+            rows.append(fut.result())
+            print(f"  {i}/{len(seeds)} listas", end="\r")
+    print()
+    return pd.DataFrame(rows).sort_values("seed").reset_index(drop=True)
+
+
 def oos_calibration(oos, y_col="winner", bins=10):
     # la validez del EV depende de que las probabilidades sigan calibradas fuera de
     # muestra. devuelve los puntos de reliability de p_oos vs el resultado real.
@@ -764,7 +807,7 @@ def plot_clv(bets, seed=0, title="distribucion de clv (apertura vs cierre)"):
     return fig, s
 
 
-def plot_slippage_curve(sweep, show=False):
+def plot_slippage_curve(sweep, show=True):
     # pnl y clv_prob en funcion del slippage. donde cruzan cero esta el limite ejecutable.
     fig, ax = plt.subplots(1, 2, figsize=(13, 4.5))
     ax[0].plot(sweep["slippage"], sweep["pnl"], "o-", color="tab:purple")
@@ -793,6 +836,46 @@ def plot_pnl_by_block(tbl, show=True):
     plt.tight_layout()
     if show:
         plt.show()
+    return fig
+
+
+def plot_walkforward_lindo(oos, best, y_col="fighter_1_won", drop_block1=True,
+                           titulo="Walk-forward: el modelo gana plata"):
+    # version de dos paneles (capital + pnl por bloque) para reportar walk-forward
+    # de un vistazo. antes vivia suelta en el notebook de apuestas; misma logica.
+    d = oos[oos["wf_block"] >= 2].reset_index(drop=True) if drop_block1 else oos.reset_index(drop=True)
+    p = d["p_oos"].to_numpy()
+    y = d[y_col].to_numpy()
+    placed, st, profit = run_strategy(p, d, y, line=best["line"], edge=float(best["edge"]),
+                                      stake=best["stake"], min_prior_fights=int(best["min_hist"]))
+    capital = np.cumsum(profit)   # ganancia acumulada apuesta por apuesta
+
+    tbl = pnl_by_block(d, best, y_col=y_col)
+
+    fig, ax = plt.subplots(1, 2, figsize=(15, 5.5), gridspec_kw={"width_ratios": [2, 1]})
+
+    # panel izquierdo: curva de capital
+    ax[0].plot(capital, color="#6c5ce7", lw=2)
+    ax[0].fill_between(range(len(capital)), capital, 0, color="#6c5ce7", alpha=0.12)
+    ax[0].axhline(0, color="gray", ls="--", lw=1)
+    ax[0].set_xlabel("apuesta (orden cronologico)")
+    ax[0].set_ylabel("ganancia acumulada (unidades)")
+    ax[0].set_title(f"Capital acumulado  (final: +{capital[-1]:.1f} u en {int(placed.sum())} apuestas)")
+    ax[0].grid(alpha=0.25)
+
+    # panel derecho: pnl por bloque, con el numero arriba de cada barra
+    colores = ["#00b894" if v >= 0 else "#d63031" for v in tbl["pnl"]]
+    barras = ax[1].bar(tbl["bloque"].astype(str), tbl["pnl"], color=colores, alpha=0.9)
+    ax[1].axhline(0, color="gray", ls="--", lw=1)
+    ax[1].bar_label(barras, fmt="%.1f", padding=3, fontsize=10)
+    ax[1].set_xlabel("bloque temporal")
+    ax[1].set_ylabel("ganancia (unidades)")
+    ax[1].set_title("Ganancia por bloque")
+    ax[1].grid(alpha=0.25, axis="y")
+
+    fig.suptitle(titulo, fontsize=14, y=1.02)
+    plt.tight_layout()
+    plt.show()
     return fig
 
 
