@@ -1,0 +1,812 @@
+# betting.py
+# analisis de valor para apuestas de ufc. el modelo predice P(gana f1) SIN ver odds;
+# las odds se usan solo afuera como payout y como referencia de mercado para detectar valor.
+# un solo archivo, ordenado por como se lee el analisis: seleccion -> bootstrap ->
+# eleccion de estrategia -> clv -> baseline -> walk-forward -> robustez -> graficos.
+
+import itertools
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+
+SEED = 67
+
+
+
+# seleccion de apuestas y metricas base
+
+def _effective_implied(X, line, slippage):
+    # devuelve las prob implicitas (con vig) del lado elegido, opcionalmente
+    # mezcladas hacia el cierre para simular slippage de ejecucion.
+    # slippage en [0,1]: 0 = consigo la apertura pura, 1 = solo consigo el cierre.
+    # solo tiene sentido sobre line="open" (el cierre es el destino del movimiento).
+    ip1 = X[f"f1_implied_prob_{line}"].to_numpy(dtype=float)
+    ip2 = X[f"f2_implied_prob_{line}"].to_numpy(dtype=float)
+    if slippage > 0.0 and line == "open":
+        ip1c = X["f1_implied_prob_close"].to_numpy(dtype=float)
+        ip2c = X["f2_implied_prob_close"].to_numpy(dtype=float)
+        ip1 = (1.0 - slippage) * ip1 + slippage * ip1c
+        ip2 = (1.0 - slippage) * ip2 + slippage * ip2c
+    return ip1, ip2
+
+
+def run_strategy(p, X, y_real, line="open", edge=0.0, overround_max=1.20,
+                 stake="flat", kelly_frac=0.25, min_prior_fights=0,
+                 slippage=0.0, mask=None):
+    # p: prob calibrada de que gana f1 (modelo sin odds)
+    # X: features (incluye columnas de odds usadas solo como payout/referencia)
+    # devuelve (placed, st, profit) alineados con el orden de las filas de X
+    ip1, ip2 = _effective_implied(X, line, slippage)
+    over = ip1 + ip2
+    ok = np.isfinite(ip1) & np.isfinite(ip2) & (ip1 > 0) & (ip2 > 0) & (over >= 1.0) & (over <= overround_max)
+    if min_prior_fights > 0 and "f1_total_fights_before" in X.columns:
+        mp = np.minimum(X["f1_total_fights_before"].to_numpy(), X["f2_total_fights_before"].to_numpy())
+        ok = ok & np.isfinite(mp) & (mp >= min_prior_fights)
+    if mask is not None:
+        ok = ok & np.asarray(mask, dtype=bool)
+    dec1 = np.where(ip1 > 0, 1.0 / ip1, 0.0)
+    dec2 = np.where(ip2 > 0, 1.0 / ip2, 0.0)
+    p2 = 1.0 - p
+    ev1 = p * dec1 - 1.0
+    ev2 = p2 * dec2 - 1.0
+    s1 = ok & (ev1 > edge) & (ev1 >= ev2)
+    s2 = ok & (ev2 > edge) & (ev2 > ev1)
+    placed = s1 | s2
+    dec = np.where(s1, dec1, np.where(s2, dec2, np.nan))
+    pmod = np.where(s1, p, np.where(s2, p2, np.nan))
+    won = np.where(s1, y_real == 1, np.where(s2, y_real == 0, False))
+    if stake == "flat":
+        st = np.where(placed, 1.0, 0.0)
+    else:
+        b = np.where(placed, dec - 1.0, np.nan)
+        f = np.where(placed, (pmod * b - (1.0 - pmod)) / b, 0.0)
+        st = np.clip(f, 0.0, None) * kelly_frac
+    placed = placed & (st > 1e-9)
+    profit = np.where(placed, np.where(won, st * (dec - 1.0), -st), 0.0)
+    return placed, st, profit
+
+
+def summarize(placed, st, profit):
+    n = int(placed.sum())
+    staked = float(st[placed].sum())
+    pnl = float(profit[placed].sum())
+    roi = pnl / staked if staked > 0 else 0.0
+    hit = float((profit[placed] > 0).sum()) / n if n > 0 else 0.0
+    return n, staked, pnl, roi, hit
+
+
+def max_drawdown(profit):
+    eq = np.cumsum(profit)
+    if len(eq) == 0:
+        return 0.0
+    return float(np.max(np.maximum.accumulate(eq) - eq))
+
+
+def reliability(p, y, bins=10):
+    p = np.asarray(p, float)
+    y = np.asarray(y, float)
+    mm = np.isfinite(p)
+    p, y = p[mm], y[mm]
+    e = np.linspace(0, 1, bins + 1)
+    ix = np.clip(np.digitize(p, e) - 1, 0, bins - 1)
+    xs, ys = [], []
+    for b in range(bins):
+        s = ix == b
+        if s.sum() > 5:
+            xs.append(p[s].mean())
+            ys.append(y[s].mean())
+    return np.array(xs), np.array(ys)
+
+
+# tests de significancia por remuestreo (bootstrap)
+
+def bootstrap_iid(profit_placed, B=2000, seed=SEED):
+    # remuestrea apuestas de forma independiente. asume que cada apuesta es iid.
+    # es el bootstrap original: optimista si hay estructura temporal o por evento.
+    x = np.asarray(profit_placed, float)
+    if len(x) == 0:
+        return 0.0, 0.0, 0.0
+    rng = np.random.default_rng(seed)
+    s = x[rng.integers(0, len(x), size=(B, len(x)))].sum(axis=1)
+    return float(np.percentile(s, 2.5)), float(x.sum()), float(np.percentile(s, 97.5))
+
+
+def bootstrap_block(profit_placed, block_len=None, B=2000, seed=SEED):
+    # moving-block bootstrap circular: remuestrea tramos contiguos en vez de
+    # apuestas sueltas, asi conserva la autocorrelacion temporal de las ganancias.
+    # block_len por defecto ~ n**(1/3) (regla habitual). respeta el orden cronologico
+    # de profit_placed (las apuestas vienen ordenadas por fecha).
+    x = np.asarray(profit_placed, float)
+    n = len(x)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    if block_len is None:
+        block_len = max(1, int(round(n ** (1.0 / 3.0))))
+    block_len = min(block_len, n)
+    n_blocks = int(np.ceil(n / block_len))
+    rng = np.random.default_rng(seed)
+    xc = np.concatenate([x, x[:block_len]])  # padding circular
+    sums = np.empty(B, float)
+    for j in range(B):
+        starts = rng.integers(0, n, size=n_blocks)
+        idx = (starts[:, None] + np.arange(block_len)[None, :]).ravel()[:n]
+        sums[j] = xc[idx].sum()
+    return float(np.percentile(sums, 2.5)), float(x.sum()), float(np.percentile(sums, 97.5))
+
+
+def bootstrap_event(profit_placed, event_ids, B=2000, seed=SEED):
+    # remuestrea EVENTOS enteros (cards), no apuestas. dos peleas de la misma
+    # noche comparten contexto (mismo dia, mismo mercado), asi que tratarlas como
+    # independientes subestima la varianza. event_ids alineado con profit_placed.
+    x = np.asarray(profit_placed, float)
+    ev = np.asarray(event_ids)
+    if len(x) == 0:
+        return 0.0, 0.0, 0.0
+    uniq = np.unique(ev)
+    groups = [x[ev == u] for u in uniq]
+    g = len(groups)
+    rng = np.random.default_rng(seed)
+    sums = np.empty(B, float)
+    for j in range(B):
+        pick = rng.integers(0, g, size=g)
+        sums[j] = sum(groups[k].sum() for k in pick)
+    return float(np.percentile(sums, 2.5)), float(x.sum()), float(np.percentile(sums, 97.5))
+
+
+def bootstrap_mean(x, B=4000, seed=SEED):
+    # bootstrap de la MEDIA de un vector (clv_prob, clv_ev, lifts).
+    # devuelve (media, ic_lo, ic_hi).
+    x = np.asarray(x, float)
+    x = x[np.isfinite(x)]
+    n = len(x)
+    if n == 0:
+        return float("nan"), float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+    boot = x[rng.integers(0, n, size=(B, n))].mean(axis=1)
+    return float(x.mean()), float(np.percentile(boot, 2.5)), float(np.percentile(boot, 97.5))
+
+
+def verdict(lo, hi):
+    return "significativo" if (lo > 0 or hi < 0) else "no distinguible de 0"
+
+
+# busqueda y eleccion honesta de estrategia
+
+GRID = list(itertools.product(["open", "close"], [0.0, 0.02, 0.05, 0.10], [0, 5], ["flat", "kelly"]))
+
+CRITERIA = {
+    "pnl": "pnl",
+    "roi": "roi",
+    "pnl_dd": "pnl_dd",
+    "sharpe": "sharpe",
+}
+
+
+def search_strategies(p, X, y_real, mask=None, slippage=0.0):
+    # corre toda la grilla sobre un tramo (mask) y devuelve la tabla de metricas.
+    # no elige nada: solo mide. pensada para correr sobre seleccion una sola vez.
+    rows = []
+    for line, edge, mat, stake in GRID:
+        placed, st, profit = run_strategy(p, X, y_real, line=line, edge=edge, stake=stake,
+                                          min_prior_fights=mat, slippage=slippage, mask=mask)
+        n, staked, pnl, roi, hit = summarize(placed, st, profit)
+        dd = max_drawdown(profit)
+        pr = profit[placed]
+        sharpe = float(pr.mean() / pr.std()) if n > 1 and pr.std() > 0 else 0.0
+        rows.append({
+            "line": line, "edge": edge, "min_hist": mat, "stake": stake,
+            "bets": n, "pnl": round(pnl, 2), "roi": round(roi, 4),
+            "drawdown": round(dd, 2),
+            "pnl_dd": round(pnl / dd, 3) if dd > 1e-9 else np.inf,
+            "sharpe": round(sharpe, 4),
+        })
+    return pd.DataFrame(rows)
+
+
+def select_best(sel, by="pnl", min_bets=30):
+    # filtra estrategias con pocas apuestas y devuelve la mejor segun el criterio.
+    # roi y sharpe se inflan con muestras chicas, por eso el gate min_bets importa.
+    if by not in CRITERIA:
+        raise ValueError(f"criterio desconocido: {by}. validos: {list(CRITERIA)}")
+    col = CRITERIA[by]
+    elegibles = sel[sel["bets"] >= min_bets]
+    if elegibles.empty:
+        raise ValueError(f"ninguna estrategia supera el gate de {min_bets} apuestas")
+    return elegibles.sort_values(col, ascending=False).iloc[0]
+
+
+def evaluate_confirmation(best, p, X, y_real, mask, label="confirmacion",
+                          boot="iid", slippage=0.0):
+    # evalua UNA estrategia ya fijada sobre el tramo de confirmacion.
+    # boot: "iid" (original) o "block" (respeta estructura temporal, mas honesto).
+    placed, st, profit = run_strategy(p, X, y_real, line=best.line, edge=float(best.edge),
+                                      stake=best.stake, min_prior_fights=int(best.min_hist),
+                                      slippage=slippage, mask=mask)
+    n, staked, pnl, roi, hit = summarize(placed, st, profit)
+    pr = profit[placed]
+    if boot == "block":
+        lo, mid, hi = bootstrap_block(pr)
+    else:
+        lo, mid, hi = bootstrap_iid(pr)
+    res = {"line": best.line, "edge": float(best.edge), "min_hist": int(best.min_hist),
+           "stake": best.stake, "boot": boot, "bets": n, "pnl": round(pnl, 2),
+           "roi": round(roi, 4), "drawdown": round(max_drawdown(profit), 2),
+           "ic95_lo": round(lo, 2), "ic95_hi": round(hi, 2), "veredicto": verdict(lo, hi)}
+    print(f"[{label}] estrategia: {best.line} edge {best.edge} min_hist {int(best.min_hist)} stake {best.stake} (boot {boot})")
+    print(f"[{label}] bets {n} pnl {pnl:.2f} roi {roi:.4f} drawdown {res['drawdown']:.1f}")
+    print(f"[{label}] ic95 pnl: [{lo:.2f}, {hi:.2f}] -> {res['veredicto']}")
+    return res
+
+
+# closing line value: el detector fino de edge
+
+def bet_table(p, X, line="open", edge=0.0, overround_max=1.20, stake="flat",
+              kelly_frac=0.25, min_prior_fights=0, slippage=0.0, mask=None):
+    # reproduce la seleccion de run_strategy pero devuelve un DataFrame POR APUESTA
+    # con el lado elegido y las columnas de CLV. solo tiene sentido con line="open".
+    ip1, ip2 = _effective_implied(X, line, slippage)
+    over = ip1 + ip2
+    ok = np.isfinite(ip1) & np.isfinite(ip2) & (ip1 > 0) & (ip2 > 0) & (over >= 1.0) & (over <= overround_max)
+    if min_prior_fights > 0 and "f1_total_fights_before" in X.columns:
+        mp = np.minimum(X["f1_total_fights_before"].to_numpy(), X["f2_total_fights_before"].to_numpy())
+        ok = ok & np.isfinite(mp) & (mp >= min_prior_fights)
+    if mask is not None:
+        ok = ok & np.asarray(mask, dtype=bool)
+    dec1 = np.where(ip1 > 0, 1.0 / ip1, 0.0)
+    dec2 = np.where(ip2 > 0, 1.0 / ip2, 0.0)
+    p2 = 1.0 - p
+    ev1 = p * dec1 - 1.0
+    ev2 = p2 * dec2 - 1.0
+    s1 = ok & (ev1 > edge) & (ev1 >= ev2)
+    s2 = ok & (ev2 > edge) & (ev2 > ev1)
+    placed = s1 | s2
+    if stake != "flat":
+        dec = np.where(s1, dec1, np.where(s2, dec2, np.nan))
+        pmod = np.where(s1, p, np.where(s2, p2, np.nan))
+        b = np.where(placed, dec - 1.0, np.nan)
+        f = np.where(placed, (pmod * b - (1.0 - pmod)) / b, 0.0)
+        st = np.clip(f, 0.0, None) * kelly_frac
+        placed = placed & (st > 1e-9)
+    ip1c = X["f1_implied_prob_close"].to_numpy()
+    ip2c = X["f2_implied_prob_close"].to_numpy()
+    q1o = X["f1_market_prob_open"].to_numpy()
+    q2o = X["f2_market_prob_open"].to_numpy()
+    q1c = X["f1_market_prob_close"].to_numpy()
+    q2c = X["f2_market_prob_close"].to_numpy()
+    ip_open = np.where(s1, ip1, ip2)
+    dec_open = np.where(s1, dec1, dec2)
+    ip_close = np.where(s1, ip1c, ip2c)
+    q_open = np.where(s1, q1o, q2o)
+    q_close = np.where(s1, q1c, q2c)
+    side = np.where(s1, "f1", "f2")
+    keep = placed & np.isfinite(ip_close) & (ip_close > 0) & np.isfinite(q_close) & np.isfinite(q_open)
+    df = pd.DataFrame({
+        "side": side[keep],
+        "ip_open": ip_open[keep], "dec_open": dec_open[keep],
+        "ip_close": ip_close[keep], "q_open": q_open[keep], "q_close": q_close[keep],
+    })
+    df["clv_ev"] = df["q_close"] * df["dec_open"] - 1.0
+    df["clv_prob"] = df["q_close"] - df["q_open"]
+    df["beat_close"] = df["ip_open"] < df["ip_close"]
+    df["is_underdog"] = df["ip_open"] < 0.5
+    return df, int(placed.sum())
+
+
+def clv_summary(bets, seed=SEED):
+    # resumen de CLV con test de significancia por bootstrap de la media de clv_ev.
+    n = len(bets)
+    if n == 0:
+        return {"n": 0, "clv_ev_mean": float("nan"), "ic95_lo": float("nan"),
+                "ic95_hi": float("nan"), "sig": "sin apuestas",
+                "beat_close_pct": float("nan"), "clv_prob_mean": float("nan")}
+    m, lo, hi = bootstrap_mean(bets["clv_ev"].to_numpy(), seed=seed)
+    return {
+        "n": n,
+        "clv_ev_mean": round(m, 4),
+        "ic95_lo": round(lo, 4), "ic95_hi": round(hi, 4),
+        "sig": verdict(lo, hi),
+        "beat_close_pct": round(100 * float(bets["beat_close"].mean()), 1),
+        "clv_prob_mean": round(float(bets["clv_prob"].mean()), 4),
+    }
+
+
+def clv_breakdown(bets, by, seed=SEED):
+    out = []
+    for key, g in bets.groupby(by):
+        row = {by: key}
+        row.update(clv_summary(g, seed=seed))
+        out.append(row)
+    return pd.DataFrame(out)
+
+
+def beat_close_test(bets):
+    # test binomial de beat_close contra 0.5 (azar). robusto a outliers.
+    # devuelve p two-sided (conservador) y p direccional (greater).
+    n = len(bets)
+    if n == 0:
+        return {"metric": "beat_close", "k": 0, "n": 0, "rate": float("nan"),
+                "p_two_sided": float("nan"), "p_greater": float("nan"),
+                "ci95": (float("nan"), float("nan")), "sig_5pct": False}
+    k = int(bets["beat_close"].sum())
+    bt = stats.binomtest(k, n, 0.5)
+    ci = bt.proportion_ci(confidence_level=0.95)
+    p_greater = stats.binomtest(k, n, 0.5, alternative="greater").pvalue
+    return {
+        "metric": "beat_close", "k": k, "n": n, "rate": round(k / n, 4),
+        "p_two_sided": float(f"{bt.pvalue:.2e}"),
+        "p_greater": float(f"{p_greater:.2e}"),
+        "ci95": (round(ci.low, 4), round(ci.high, 4)),
+        "sig_5pct": bool(bt.pvalue < 0.05),
+    }
+
+
+def clv_prob_test(bets, seed=SEED):
+    # bootstrap de la media de clv_prob (movimiento de prob justa a favor).
+    # mas estable que clv_ev: acotada en [-1,1], sin las colas de los underdogs.
+    n = len(bets)
+    if n == 0:
+        return {"metric": "clv_prob", "n": 0, "mean": float("nan"),
+                "ic95_lo": float("nan"), "ic95_hi": float("nan"), "sig": "sin apuestas"}
+    m, lo, hi = bootstrap_mean(bets["clv_prob"].to_numpy(), seed=seed)
+    return {
+        "metric": "clv_prob", "n": n, "mean": round(m, 4),
+        "ic95_lo": round(lo, 4), "ic95_hi": round(hi, 4), "sig": verdict(lo, hi),
+    }
+
+
+# comparacion contra el baseline del mercado
+
+def universe(X, overround_max=1.20, min_prior_fights=0, mask=None):
+    # peleas elegibles: pasan overround y madurez pero SIN filtro de EV.
+    # son todas las que el modelo podria apostar, sin importar su prediccion.
+    # devuelve una fila por lado (f1 y f2) de cada pelea elegible.
+    ip1o = X["f1_implied_prob_open"].to_numpy()
+    ip2o = X["f2_implied_prob_open"].to_numpy()
+    ip1c = X["f1_implied_prob_close"].to_numpy()
+    ip2c = X["f2_implied_prob_close"].to_numpy()
+    q1o = X["f1_market_prob_open"].to_numpy()
+    q2o = X["f2_market_prob_open"].to_numpy()
+    q1c = X["f1_market_prob_close"].to_numpy()
+    q2c = X["f2_market_prob_close"].to_numpy()
+    over = ip1o + ip2o
+    ok = (np.isfinite(ip1o) & np.isfinite(ip2o) & (ip1o > 0) & (ip2o > 0)
+          & (over >= 1.0) & (over <= overround_max)
+          & np.isfinite(ip1c) & np.isfinite(ip2c) & (ip1c > 0) & (ip2c > 0))
+    if min_prior_fights > 0 and "f1_total_fights_before" in X.columns:
+        mp = np.minimum(X["f1_total_fights_before"].to_numpy(), X["f2_total_fights_before"].to_numpy())
+        ok = ok & np.isfinite(mp) & (mp >= min_prior_fights)
+    if mask is not None:
+        ok = ok & np.asarray(mask, dtype=bool)
+    rows = []
+    for i in np.where(ok)[0]:
+        for side, ip_o, ip_c, q_o, q_c in [
+            ("f1", ip1o[i], ip1c[i], q1o[i], q1c[i]),
+            ("f2", ip2o[i], ip2c[i], q2o[i], q2c[i]),
+        ]:
+            rows.append({
+                "side": side, "ip_open": ip_o, "ip_close": ip_c,
+                "q_open": q_o, "q_close": q_c,
+                "is_underdog": ip_o < 0.5,
+                "beat_close": bool(ip_o < ip_c),
+                "clv_prob": q_c - q_o,
+            })
+    return pd.DataFrame(rows)
+
+
+def _chi2_two_props(k1, n1, k2, n2):
+    # compara dos proporciones con chi2. si la tabla es degenerada (alguna celda en
+    # cero o muestra vacia) chi2 no esta definido: cae a un test exacto de fisher.
+    if n1 == 0 or n2 == 0:
+        return float("nan"), False
+    tabla = np.array([[k1, n1 - k1], [k2, n2 - k2]])
+    try:
+        _, p, _, _ = stats.chi2_contingency(tabla, correction=False)
+    except ValueError:
+        _, p = stats.fisher_exact(tabla)
+    return float(f"{p:.2e}"), bool(p < 0.05)
+
+
+def _bootstrap_lift(model_vals, base_vals, B=4000, seed=SEED):
+    # bootstrap del lift (media_modelo - media_baseline) de clv_prob por subgrupo.
+    # da un IC95 del lift, no solo un p-valor. resampleo independiente en cada grupo.
+    m = np.asarray(model_vals, float)
+    b = np.asarray(base_vals, float)
+    m = m[np.isfinite(m)]
+    b = b[np.isfinite(b)]
+    if len(m) == 0 or len(b) == 0:
+        return float("nan"), float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+    bm = m[rng.integers(0, len(m), size=(B, len(m)))].mean(axis=1)
+    bb = b[rng.integers(0, len(b), size=(B, len(b)))].mean(axis=1)
+    d = bm - bb
+    return float(m.mean() - b.mean()), float(np.percentile(d, 2.5)), float(np.percentile(d, 97.5))
+
+
+def baseline_vs_model(bets, X, overround_max=1.20, min_prior_fights=0, mask=None, seed=SEED):
+    # compara beat_close y clv_prob del universo elegible vs las apuestas del modelo.
+    # el edge real del modelo es el LIFT sobre el baseline, no el numero absoluto.
+    # incluye p-valor del lift de beat_close (chi2) e IC95 del lift de clv_prob (bootstrap).
+    univ = universe(X, overround_max=overround_max, min_prior_fights=min_prior_fights, mask=mask)
+    rows = []
+    for label, mu, mm in [
+        ("global", np.ones(len(univ), dtype=bool), np.ones(len(bets), dtype=bool)),
+        ("favorito", ~univ["is_underdog"], ~bets["is_underdog"]),
+        ("underdog", univ["is_underdog"], bets["is_underdog"]),
+    ]:
+        u = univ[mu]
+        m = bets[mm]
+        k_u = int(u["beat_close"].sum())
+        n_u = len(u)
+        k_m = int(m["beat_close"].sum())
+        n_m = len(m)
+        bc_u = round(k_u / n_u, 4) if n_u > 0 else float("nan")
+        bc_m = round(k_m / n_m, 4) if n_m > 0 else float("nan")
+        lift_bc = round(bc_m - bc_u, 4) if n_u > 0 and n_m > 0 else float("nan")
+        p_lift, sig_bc = _chi2_two_props(k_m, n_m, k_u, n_u)
+        cp_lift, cp_lo, cp_hi = _bootstrap_lift(m["clv_prob"].to_numpy(), u["clv_prob"].to_numpy(), seed=seed)
+        rows.append({
+            "grupo": label,
+            "n_baseline": n_u, "bc_baseline": bc_u, "n_modelo": n_m, "bc_modelo": bc_m,
+            "lift_bc": lift_bc, "p_lift_bc": p_lift, "sig_bc": "si" if sig_bc else "no",
+            "cp_lift": round(cp_lift, 4), "cp_lift_lo": round(cp_lo, 4), "cp_lift_hi": round(cp_hi, 4),
+            "sig_cp": verdict(cp_lo, cp_hi),
+        })
+    return pd.DataFrame(rows)
+
+
+def print_verdict(res):
+    print("lift de beat_close (modelo vs baseline)")
+    cols = ["grupo", "n_baseline", "bc_baseline", "n_modelo", "bc_modelo", "lift_bc", "p_lift_bc", "sig_bc"]
+    print(res[cols].to_string(index=False))
+    print()
+    print("lift de clv_prob con ic95 (bootstrap)")
+    cols_cp = ["grupo", "cp_lift", "cp_lift_lo", "cp_lift_hi", "sig_cp"]
+    print(res[cols_cp].to_string(index=False))
+    print()
+    print("veredicto por grupo")
+    for _, row in res.iterrows():
+        g = row["grupo"]
+        if row["sig_bc"] == "si" and row["lift_bc"] > 0:
+            print(f"  [{g}] lift genuino: modelo {row['bc_modelo']:.1%} vs baseline {row['bc_baseline']:.1%} "
+                  f"(+{row['lift_bc']*100:.1f}pp, p={row['p_lift_bc']}), clv_prob lift {row['cp_lift']:+.4f} {row['sig_cp']}")
+        elif row["sig_bc"] == "si" and row["lift_bc"] < 0:
+            print(f"  [{g}] modelo {row['bc_modelo']:.1%} por debajo del baseline {row['bc_baseline']:.1%} "
+                  f"(p={row['p_lift_bc']}) -> seleccion peor que el azar")
+        else:
+            print(f"  [{g}] lift {row['lift_bc']*100:+.1f}pp no distinguible: el modelo no agrega ni quita vs baseline")
+
+
+# backtest temporal de ventana expansiva
+
+def walk_forward_predict(df, train_predict_fn, feats, date_col="event_date",
+                         n_blocks=5, seed=SEED, verbose=True):
+    # backtest de ventana expansiva. parte el dataset ordenado por fecha en n_blocks.
+    # para el bloque de prediccion k (1-indexado interno):
+    #   val   = bloque k-1   (early stopping + calibracion)
+    #   train = bloques 0..k-2
+    #   pred  = bloque k     (out-of-sample puro, nunca visto)
+    # para el primer bloque predecible (sin train propio) usa el bloque previo como
+    # train y val a la vez (degenerado, se avisa). concatena todas las predicciones OOS:
+    # cada pelea aparece una sola vez.
+    #
+    # train_predict_fn(train_df, val_df, pred_df, feats, seed) -> (p_pred, val_auc)
+    #   la define el notebook para replicar exactamente tu setup (XGB + balance + isotonica).
+    #
+    # devuelve un DataFrame OOS (subset de df, mismo orden cronologico de prediccion)
+    # con una columna extra "p_oos" (prob calibrada de que gana f1) y "wf_block".
+    ds = df.sort_values(date_col).reset_index(drop=True)
+    n = len(ds)
+    bs = n // n_blocks
+    cuts = [i * bs for i in range(n_blocks)] + [n]
+    if verbose:
+        print(f"total peleas: {n} | bloques: {n_blocks} | peleas/bloque: ~{bs}")
+        for i in range(n_blocks):
+            blk = ds.iloc[cuts[i]:cuts[i + 1]]
+            print(f"  bloque {i}: {cuts[i]}-{cuts[i + 1] - 1} "
+                  f"({str(blk[date_col].min())[:10]} a {str(blk[date_col].max())[:10]}) {len(blk)} peleas")
+    pieces = []
+    for k in range(1, n_blocks):
+        pred_df = ds.iloc[cuts[k]:cuts[k + 1]].copy()
+        if k == 1:
+            train_df = ds.iloc[cuts[0]:cuts[1]].copy()
+            val_df = train_df
+            if verbose:
+                print(f"  aviso: bloque {k} usa el bloque previo como train y val (poca historia)")
+        else:
+            val_df = ds.iloc[cuts[k - 1]:cuts[k]].copy()
+            train_df = ds.iloc[cuts[0]:cuts[k - 1]].copy()
+        p_pred, val_auc = train_predict_fn(train_df, val_df, pred_df, feats, seed)
+        pred_df = pred_df.copy()
+        pred_df["p_oos"] = np.asarray(p_pred, float)
+        pred_df["wf_block"] = k
+        pieces.append(pred_df)
+        if verbose:
+            print(f"  bloque {k} (pred): {len(pred_df)} peleas | val auc={val_auc:.4f}")
+    oos = pd.concat(pieces, axis=0).reset_index(drop=True)
+    if verbose:
+        print(f"walk-forward: {len(oos)} peleas oos ({100 * len(oos) / n:.1f}% del dataset)")
+    return oos
+
+
+def date_mask(X_or_df, date_col, min_date=None, max_date=None):
+    # mascara booleana por rango de fechas, para recortar eras viejas del backtest.
+    d = pd.to_datetime(X_or_df[date_col])
+    m = np.ones(len(d), dtype=bool)
+    if min_date is not None:
+        m = m & (d >= pd.to_datetime(min_date)).to_numpy()
+    if max_date is not None:
+        m = m & (d <= pd.to_datetime(max_date)).to_numpy()
+    return m
+
+
+def run_pnl(oos, best, y_col="winner", target_is_f1=True, boot="block",
+            event_col=None, slippage=0.0, mask=None, label="walk-forward"):
+    # corre la estrategia elegida sobre la serie oos y testea el pnl con el bootstrap pedido.
+    p = oos["p_oos"].to_numpy()
+    y_real = oos[y_col].to_numpy() if target_is_f1 else (1 - oos[y_col].to_numpy())
+    placed, st, profit = run_strategy(p, oos, y_real, line=best["line"], edge=float(best["edge"]),
+                                      stake=best["stake"], min_prior_fights=int(best["min_hist"]),
+                                      slippage=slippage, mask=mask)
+    n, staked, pnl, roi, hit = summarize(placed, st, profit)
+    pr = profit[placed]
+    if boot == "block":
+        lo, mid, hi = bootstrap_block(pr)
+    elif boot == "event" and event_col is not None:
+        lo, mid, hi = bootstrap_event(pr, oos[event_col].to_numpy()[placed])
+    else:
+        lo, mid, hi = bootstrap_iid(pr)
+    res = {"label": label, "boot": boot, "bets": n, "pnl": round(pnl, 2), "roi": round(roi, 4),
+           "drawdown": round(max_drawdown(profit), 2), "ic95_lo": round(lo, 2),
+           "ic95_hi": round(hi, 2), "veredicto": verdict(lo, hi)}
+    print(f"[{label}] estrategia {best['line']} edge {best['edge']} {best['stake']} mh{int(best['min_hist'])} slip {slippage}")
+    print(f"[{label}] bets {n} pnl {pnl:.2f} roi {roi:.4f} dd {res['drawdown']:.2f} | boot {boot} ic95 [{lo:.2f}, {hi:.2f}] -> {res['veredicto']}")
+    return res, (placed, st, profit)
+
+
+def pnl_by_block(oos, best, y_col="winner", target_is_f1=True, slippage=0.0):
+    # pnl por bloque temporal, para ver si el edge es estable o concentrado en una era.
+    rows = []
+    for b in sorted(oos["wf_block"].unique()):
+        m = (oos["wf_block"] == b).to_numpy()
+        sub = oos[m]
+        p = sub["p_oos"].to_numpy()
+        y_real = sub[y_col].to_numpy() if target_is_f1 else (1 - sub[y_col].to_numpy())
+        placed, st, profit = run_strategy(p, sub, y_real, line=best["line"], edge=float(best["edge"]),
+                                          stake=best["stake"], min_prior_fights=int(best["min_hist"]),
+                                          slippage=slippage)
+        n, staked, pnl, roi, hit = summarize(placed, st, profit)
+        rows.append({"bloque": int(b), "peleas": len(sub), "bets": n,
+                     "pnl": round(pnl, 2), "roi": round(roi, 4)})
+    return pd.DataFrame(rows)
+
+
+def run_clv(oos, best, y_col="winner", target_is_f1=True, slippage=0.0, mask=None, seed=SEED):
+    # CLV completo sobre la serie oos: resumen, tests robustos y baseline vs modelo.
+    p = oos["p_oos"].to_numpy()
+    bets, n_placed = bet_table(p, oos, line="open", edge=float(best["edge"]), stake=best["stake"],
+                               min_prior_fights=int(best["min_hist"]), slippage=slippage, mask=mask)
+    print(f"apuestas colocadas: {n_placed} | con datos de cierre: {len(bets)}")
+    print("clv global:", clv_summary(bets, seed=seed))
+    print("beat_close:", beat_close_test(bets))
+    print("clv_prob:", clv_prob_test(bets, seed=seed))
+    base = baseline_vs_model(bets, oos, min_prior_fights=int(best["min_hist"]), mask=mask, seed=seed)
+    return bets, base
+
+
+# controles de robustez (placebo, slippage, semillas)
+
+def placebo_control(p_real, X, best, n_reps=200, mode="shuffle", seed=SEED):
+    # control negativo: corre el mismo pipeline (bet_table + baseline_vs_model) con
+    # predicciones SIN informacion y mide el lift global de beat_close. si el pipeline
+    # generara lift positivo por construccion (artefacto del filtro de EV), el placebo
+    # tambien daria lift > 0. lo esperable es que el placebo este centrado en 0 y que
+    # el lift real quede afuera de esa distribucion nula.
+    #   mode="shuffle": permuta las p reales (mantiene la distribucion marginal)
+    #   mode="uniform": p ~ U(0,1)
+    rng = np.random.default_rng(seed)
+    p_real = np.asarray(p_real, float)
+    lifts = np.empty(n_reps, float)
+    for j in range(n_reps):
+        if mode == "uniform":
+            p = rng.random(len(p_real))
+        else:
+            p = p_real.copy()
+            rng.shuffle(p)
+        bets, _ = bet_table(p, X, line="open", edge=float(best["edge"]), stake=best["stake"],
+                            min_prior_fights=int(best["min_hist"]))
+        if len(bets) == 0:
+            lifts[j] = np.nan
+            continue
+        base = baseline_vs_model(bets, X, min_prior_fights=int(best["min_hist"]))
+        g = base[base["grupo"] == "global"].iloc[0]
+        lifts[j] = g["lift_bc"]
+    lifts = lifts[np.isfinite(lifts)]
+    out = {"n_reps": len(lifts), "mode": mode,
+           "null_mean": round(float(lifts.mean()), 4),
+           "null_lo": round(float(np.percentile(lifts, 2.5)), 4),
+           "null_hi": round(float(np.percentile(lifts, 97.5)), 4)}
+    return out, lifts
+
+
+def slippage_sweep(p, X, y_real, best, slippages=(0.0, 0.25, 0.5, 0.75, 1.0), seed=SEED):
+    # barrido de slippage: cuanto del movimiento apertura->cierre puedo perder antes
+    # de que el edge muera. slippage=0 es apertura pura, slippage=1 es solo el cierre.
+    # mide pnl, roi y el lift de clv_prob en cada nivel. es el edge "ejecutable".
+    rows = []
+    for s in slippages:
+        placed, st, profit = run_strategy(p, X, y_real, line=best["line"], edge=float(best["edge"]),
+                                          stake=best["stake"], min_prior_fights=int(best["min_hist"]),
+                                          slippage=s)
+        n, staked, pnl, roi, hit = summarize(placed, st, profit)
+        bets, _ = bet_table(p, X, line="open", edge=float(best["edge"]), stake=best["stake"],
+                            min_prior_fights=int(best["min_hist"]), slippage=s)
+        cp = clv_prob_test(bets, seed=seed)
+        bc = beat_close_test(bets)
+        rows.append({"slippage": s, "bets": n, "pnl": round(pnl, 2), "roi": round(roi, 4),
+                     "clv_prob": cp["mean"], "clv_prob_sig": cp["sig"],
+                     "beat_close": bc["rate"], "beat_close_sig5pct": bc["sig_5pct"]})
+    return pd.DataFrame(rows)
+
+
+def seed_stability(df, train_predict_fn, feats, best, walk_forward_predict, run_pnl,
+                   seeds=(11, 23, 67, 101, 202), n_blocks=5, boot="block", y_col="winner"):
+    # reentrena el walk-forward con varias semillas y junta el veredicto del pnl.
+    # si la conclusion depende de la semilla, no es robusta. caro: reentrena N veces.
+    rows = []
+    for sd in seeds:
+        oos = walk_forward_predict(df, train_predict_fn, feats, n_blocks=n_blocks, seed=sd, verbose=False)
+        res, _ = run_pnl(oos, best, y_col=y_col, boot=boot, label=f"seed {sd}")
+        rows.append({"seed": sd, "bets": res["bets"], "pnl": res["pnl"], "roi": res["roi"],
+                     "ic95_lo": res["ic95_lo"], "ic95_hi": res["ic95_hi"], "veredicto": res["veredicto"]})
+    return pd.DataFrame(rows)
+
+
+def oos_calibration(oos, y_col="winner", bins=10):
+    # la validez del EV depende de que las probabilidades sigan calibradas fuera de
+    # muestra. devuelve los puntos de reliability de p_oos vs el resultado real.
+    return reliability(oos["p_oos"].to_numpy(), oos[y_col].to_numpy(), bins=bins)
+
+
+# graficos
+
+def plot_betting_analysis(best, p_test, Xte, y_real, cut, segment="confirmation",
+                          edges=(0.0, 0.02, 0.05, 0.10, 0.15), diag_stake="flat",
+                          market_col="f1_market_prob_close", seed=0, title=None, show=True):
+    # cuatro paneles para una estrategia ya elegida. unica fuente de verdad: best.
+    line = best["line"]
+    edge = float(best["edge"])
+    stake = best["stake"]
+    min_hist = int(best["min_hist"])
+    n_all = len(y_real)
+    idx = np.arange(n_all)
+    seg_mask = (idx >= cut) if segment == "confirmation" else (idx < cut)
+    fig, ax = plt.subplots(2, 2, figsize=(13, 9))
+    for ln, color in [("open", "tab:green"), ("close", "tab:red")]:
+        r = [summarize(*run_strategy(p_test, Xte, y_real, line=ln, edge=e, stake=diag_stake))[3] for e in edges]
+        ax[0, 0].plot(edges, r, "o-", color=color, label=ln)
+    ax[0, 0].axvline(edge, color="black", ls=":", lw=1, label=f"edge elegido ({edge})")
+    ax[0, 0].axhline(0, color="gray", ls="--", lw=1)
+    ax[0, 0].set_xlabel("edge minimo (ev)")
+    ax[0, 0].set_ylabel("roi")
+    ax[0, 0].set_title(f"roi vs edge (global, {diag_stake})")
+    ax[0, 0].legend()
+    mx, my = reliability(p_test, y_real)
+    kx, ky = reliability(Xte[market_col].to_numpy(), y_real)
+    ax[0, 1].plot([0, 1], [0, 1], "--", color="gray", label="perfecta")
+    ax[0, 1].plot(mx, my, "o-", color="tab:blue", label="modelo sin odds")
+    ax[0, 1].plot(kx, ky, "o-", color="tab:orange", label="mercado (cierre)")
+    ax[0, 1].set_xlabel("prob predicha")
+    ax[0, 1].set_ylabel("frec real (gano f1)")
+    ax[0, 1].set_title("quien estima mejor a f1")
+    ax[0, 1].legend()
+    _, _, pr_full = run_strategy(p_test, Xte, y_real, line=line, edge=edge, stake=stake, min_prior_fights=min_hist)
+    ax[1, 0].plot(np.cumsum(pr_full), color="tab:purple")
+    ax[1, 0].axhline(0, color="gray", ls="--", lw=1)
+    ax[1, 0].axvline(cut, color="black", ls=":", lw=1.2, label="seleccion | confirmacion")
+    ax[1, 0].set_xlabel("pelea de test (cronologico)")
+    ax[1, 0].set_ylabel("ganancia acum (unidades)")
+    ax[1, 0].set_title(f"capital ({line} edge {edge} {stake} mh{min_hist})")
+    ax[1, 0].legend()
+    placed, st, profit = run_strategy(p_test, Xte, y_real, line=line, edge=edge, stake=stake,
+                                      min_prior_fights=min_hist, mask=seg_mask)
+    pr = profit[placed]
+    result = {"segment": segment, "line": line, "edge": edge, "stake": stake, "min_hist": min_hist, "bets": int(placed.sum())}
+    if len(pr) > 0:
+        rng = np.random.default_rng(seed)
+        s = pr[rng.integers(0, len(pr), size=(2000, len(pr)))].sum(axis=1)
+        lo, hi = float(np.percentile(s, 2.5)), float(np.percentile(s, 97.5))
+        ax[1, 1].hist(s, bins=40, color="tab:gray", alpha=0.8)
+        ax[1, 1].axvline(0, color="red", ls="--", lw=1.5, label="cero")
+        ax[1, 1].axvline(lo, color="black", ls=":", lw=1)
+        ax[1, 1].axvline(hi, color="black", ls=":", lw=1, label="ic95")
+        result.update({"pnl": round(float(pr.sum()), 2), "ic95_lo": round(lo, 2), "ic95_hi": round(hi, 2),
+                       "veredicto": "significativo" if (lo > 0 or hi < 0) else "no distinguible de 0"})
+    else:
+        result.update({"pnl": 0.0, "ic95_lo": 0.0, "ic95_hi": 0.0, "veredicto": "sin apuestas"})
+    ax[1, 1].set_xlabel(f"pnl remuestreado ({segment})")
+    ax[1, 1].set_ylabel("frecuencia")
+    ax[1, 1].set_title(f"bootstrap pnl ({segment})")
+    ax[1, 1].legend()
+    if title:
+        fig.suptitle(title, fontsize=13, y=1.01)
+    plt.tight_layout()
+    if show:
+        plt.show()
+    return fig, result
+
+
+def plot_clv(bets, seed=0, title="distribucion de clv (apertura vs cierre)"):
+    s = clv_summary(bets, seed=seed)
+    ev = bets["clv_ev"].to_numpy()
+    fig, ax = plt.subplots(1, 2, figsize=(13, 4.5))
+    ax[0].hist(ev, bins=40, color="tab:gray", alpha=0.85)
+    ax[0].axvline(0, color="red", ls="--", lw=1.5, label="cero")
+    ax[0].axvline(s["clv_ev_mean"], color="tab:blue", ls="-", lw=2, label=f"media {s['clv_ev_mean']:.3f}")
+    ax[0].set_xlabel("clv por apuesta (ev al cierre de-viggeado)")
+    ax[0].set_ylabel("frecuencia")
+    ax[0].set_title("distribucion de clv")
+    ax[0].legend()
+    rng = np.random.default_rng(seed)
+    n = len(ev)
+    boot = ev[rng.integers(0, n, size=(4000, n))].mean(axis=1)
+    ax[1].hist(boot, bins=40, color="tab:green", alpha=0.7)
+    ax[1].axvline(0, color="red", ls="--", lw=1.5, label="cero")
+    ax[1].axvline(s["ic95_lo"], color="black", ls=":", lw=1)
+    ax[1].axvline(s["ic95_hi"], color="black", ls=":", lw=1, label="ic95")
+    ax[1].set_xlabel("media de clv remuestreada")
+    ax[1].set_ylabel("frecuencia")
+    ax[1].set_title(f"bootstrap de la media -> {s['sig']}")
+    ax[1].legend()
+    fig.suptitle(title, fontsize=13, y=1.02)
+    plt.tight_layout()
+    plt.show()
+    return fig, s
+
+
+def plot_slippage_curve(sweep, show=False):
+    # pnl y clv_prob en funcion del slippage. donde cruzan cero esta el limite ejecutable.
+    fig, ax = plt.subplots(1, 2, figsize=(13, 4.5))
+    ax[0].plot(sweep["slippage"], sweep["pnl"], "o-", color="tab:purple")
+    ax[0].axhline(0, color="gray", ls="--", lw=1)
+    ax[0].set_xlabel("slippage (fraccion del movimiento apertura->cierre)")
+    ax[0].set_ylabel("pnl")
+    ax[0].set_title("pnl vs slippage")
+    ax[1].plot(sweep["slippage"], sweep["clv_prob"], "o-", color="tab:blue")
+    ax[1].axhline(0, color="gray", ls="--", lw=1)
+    ax[1].set_xlabel("slippage")
+    ax[1].set_ylabel("clv_prob medio")
+    ax[1].set_title("clv_prob vs slippage")
+    plt.tight_layout()
+    if show:
+        plt.show()
+    return fig
+
+
+def plot_pnl_by_block(tbl, show=True):
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    ax.bar(tbl["bloque"].astype(str), tbl["pnl"], color="tab:purple", alpha=0.8)
+    ax.axhline(0, color="gray", ls="--", lw=1)
+    ax.set_xlabel("bloque temporal")
+    ax.set_ylabel("pnl")
+    ax.set_title("pnl por bloque (estabilidad temporal del edge)")
+    plt.tight_layout()
+    if show:
+        plt.show()
+    return fig
+
+
+def plot_placebo(real_lift, null_lifts, show=True):
+    # ubica el lift real contra la distribucion nula del control placebo.
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.hist(null_lifts, bins=30, color="tab:gray", alpha=0.8, label="nulo (placebo)")
+    ax.axvline(0, color="black", ls="--", lw=1)
+    ax.axvline(real_lift, color="tab:red", lw=2, label=f"lift real ({real_lift:+.4f})")
+    ax.set_xlabel("lift global de beat_close")
+    ax.set_ylabel("frecuencia")
+    ax.set_title("control placebo: lift real vs predicciones sin informacion")
+    ax.legend()
+    plt.tight_layout()
+    if show:
+        plt.show()
+    return fig

@@ -210,7 +210,7 @@ def temporal_cv_folds(df, n_folds=4, test_size=0.1, date_col="event_date"):
 
 from concurrent.futures import ThreadPoolExecutor
 
-def tune_xgboost_cv(df, n_iter=40, n_folds=4, augment_train=False, seed=0, n_threads=8):
+def tune_xgboost_cv(df, n_iter=40, n_folds=4, augment_train=True, seed=0, n_threads=8):
     rng = np.random.default_rng(seed)
     space = {
         "max_depth": [2, 3, 4, 5, 6, 8, 10, 12, 14],
