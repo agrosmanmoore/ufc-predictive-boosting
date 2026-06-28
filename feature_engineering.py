@@ -722,11 +722,12 @@ def add_matchup_features(df):
     return df
 
 
-def drop_redundant_raw(df):
-    # elimina los pares f1_/f2_ cuyo diff ya existe, el diff captura la comparacion
-    # se conservan las columnas con informacion de nivel absoluto: experiencia total,
-    # incertidumbre (_rd), volatilidad (_vol), odds, matchups, frame y cambio de division
-    keep = ("total_fights_before", "_rd", "_vol", "prob_open", "prob_close",
+def drop_redundant_raw(df, drop_weight_class=True, drop_odds=True):
+    # elimina los pares f1_/f2_ cuyo diff ya existe, el diff captura la comparacion.
+    # se conservan las columnas con info de nivel absoluto: experiencia total,
+    # incertidumbre (_rd), volatilidad (_vol), matchups, frame y cambio de division.
+    # este notebook no tiene betting, asi que tira todas las odds y los dummies de peso.
+    keep = ("total_fights_before", "_rd", "_vol",
             "exp_strikes", "exp_td", "grap_matchup", "frame", "division_change")
     drop = []
     for col in df.columns:
@@ -738,5 +739,13 @@ def drop_redundant_raw(df):
         for raw in (f"f1_{base}", f"f2_{base}"):
             if raw in df.columns:
                 drop.append(raw)
+    if drop_odds:
+        drop += [c for c in df.columns if "implied_prob" in c or "market_prob" in c]
+    if drop_weight_class:
+        drop += [c for c in df.columns if c.startswith("weight_class_")]
+    drop = sorted(set(drop) & set(df.columns))
+    odds_restantes = sum(("implied_prob" in c or "market_prob" in c)
+                         for c in df.columns if c not in drop)
     print(f"drop_redundant_raw: {len(drop)} columnas eliminadas")
+    print(f"odds restantes: {odds_restantes}")
     return df.drop(columns=drop)
