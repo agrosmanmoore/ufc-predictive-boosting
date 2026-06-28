@@ -1,3 +1,4 @@
+import joblib
 import numpy as np
 import matplotlib.pyplot as plt
 from xgboost import XGBClassifier
@@ -135,3 +136,35 @@ class XGBoostModel:
 
         plt.tight_layout()
         plt.show()
+
+
+class MajorityBaseline:
+    # predictor de clase mayoritaria, con la misma interfaz minima (fit/predict_proba)
+    # que cualquier otro modelo del proyecto, para poder compararlo con evaluation.compare_models
+    def fit(self, X, y):
+        self.p_ = float(np.mean(y))
+        return self
+
+    def predict_proba(self, X):
+        p = np.full(len(X), self.p_)
+        return np.column_stack([1 - p, p])
+
+
+def save_artifact(path, model, calibrator, features, split_config, oos_predictions):
+    # serializa el artefacto final del proyecto: el modelo elegido, su calibrador
+    # isotonico, la lista de features que espera, la definicion del split usado para
+    # entrenarlo, y las predicciones out-of-sample del walk-forward de validacion.
+    # betting.ipynb y final_evaluation.ipynb solo leen este archivo, nunca reentrenan.
+    artifact = {
+        "model": model,
+        "calibrator": calibrator,
+        "features": list(features),
+        "split_config": dict(split_config),
+        "oos_predictions": oos_predictions,
+    }
+    joblib.dump(artifact, path)
+    return artifact
+
+
+def load_artifact(path):
+    return joblib.load(path)

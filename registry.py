@@ -38,8 +38,8 @@ def _auto_metrics(model, X, y):
         "roc_auc": roc_auc_score(y, p),
     }
     try:
-        # reutiliza el modulo de calibracion si esta disponible
-        from calibration import calibration_metrics
+        # reutiliza el modulo de evaluacion si esta disponible
+        from evaluation import calibration_metrics
         cm = calibration_metrics(y, p)
         out.update({"brier": cm["brier"], "log_loss": cm["log_loss"], "ece": cm["ece"]})
     except Exception:

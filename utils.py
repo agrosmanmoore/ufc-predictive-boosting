@@ -65,7 +65,7 @@ def temporal_split(df, eval_size=0.1, test_size=0.1, date_col="event_date", targ
 DEFAULT_DROP = [
     "event_date", "fighter_1_won", "fight_id", "event_id", "event_name",
     "fighter_1_id", "fighter_2_id", "f1_name", "f2_name",
-    "f1_dob", "f2_dob", "f1_stance", "f2_stance",
+    "f1_dob", "f2_dob", "f1_stance", "f2_stance", "weight_class",
     "winner", "result", "result_details", "finish_round",
     "finish_time", "total_fight_seconds",
     "ko_win", "sub_win", "decision_win", "draw", "no_contest",
@@ -162,15 +162,9 @@ def _prepare_fold(train, valid, target="fighter_1_won", drop_cols=None, augment_
     if augment_train:
         train = balance_dataset(train, target).sample(frac=1, random_state=0).reset_index(drop=True)
 
-    default_drop = [
-        "event_date", target, "fight_id", "event_id", "event_name",
-        "fighter_1_id", "fighter_2_id", "f1_name", "f2_name",
-        "f1_dob", "f2_dob", "f1_stance", "f2_stance",
-        "winner", "result", "result_details", "finish_round",
-        "finish_time", "total_fight_seconds",
-        "ko_win", "sub_win", "decision_win", "draw", "no_contest",
-        "referee", "event_city", "event_country",
-    ]
+    # mismo drop por defecto que to_features(), para que el feature set de un fold
+    # de walk-forward/CV sea consistente con el del split temporal principal
+    default_drop = list(DEFAULT_DROP) + ([target] if target not in DEFAULT_DROP else [])
     drop_cols = list(set(default_drop + (drop_cols or [])))
     drop_cols = [c for c in drop_cols if c in train.columns]
     feature_cols = [c for c in train.columns if c not in drop_cols]

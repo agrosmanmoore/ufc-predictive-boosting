@@ -1,12 +1,21 @@
+# evaluation.py
+# todo lo que mide que tan bueno es un modelo predictivo (no de apuestas): accuracy,
+# ROC AUC, calibracion, matriz de confusion, importancia de features, y la mecanica
+# generica de walk-forward (que tambien usa betting/ para generar las predicciones OOS
+# sobre las que corre el analisis de apuestas).
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
-from sklearn.metrics import brier_score_loss, log_loss
+from sklearn.metrics import (
+    accuracy_score, roc_auc_score, brier_score_loss, log_loss,
+    confusion_matrix, ConfusionMatrixDisplay,
+)
 from sklearn.linear_model import LogisticRegression
 from sklearn.isotonic import IsotonicRegression
 
-# mismo estilo que analysis.py
+# mismo estilo que el resto del proyecto
 sns.set_theme(style="whitegrid", palette="muted", font_scale=1.1)
 plt.rcParams["figure.dpi"] = 120
 plt.rcParams["axes.spines.top"] = False
@@ -16,6 +25,74 @@ BLUE = "#7ba8e0"
 RED = "#e07b7b"
 GRAY = "#888780"
 
+
+# ---------------------------------------------------------------------------
+# scoring generico: misma interfaz para XGBoostModel o cualquier estimador sklearn
+# ---------------------------------------------------------------------------
+
+def proba_f1(model, X):
+    # P(gana f1) en 1-D, sea cual sea la forma que devuelva predict_proba
+    p = np.asarray(model.predict_proba(X))
+    return p[:, 1] if p.ndim == 2 else p
+
+
+def score(model, X, y):
+    # accuracy + roc auc, igual para cualquier modelo con predict_proba
+    proba = proba_f1(model, X)
+    pred = (proba >= 0.5).astype(int)
+    return {"accuracy": accuracy_score(y, pred), "roc_auc": roc_auc_score(y, proba)}
+
+
+def confusion_matrix_report(y_true, y_pred, labels=("f2 gana", "f1 gana"), show=True):
+    cm = confusion_matrix(y_true, y_pred)
+    if show:
+        disp = ConfusionMatrixDisplay(cm, display_labels=labels)
+        disp.plot(cmap="Blues", colorbar=False)
+        plt.title("Matriz de confusion")
+        plt.show()
+    return cm
+
+
+def permutation_importance_auc(model, X, y, n_reps=3, seed=0):
+    # cuanto cae el AUC al permutar cada feature de a una. no se deja enganar por la
+    # cardinalidad como el gain de los arboles, y funciona igual para cualquier modelo.
+    rng = np.random.default_rng(seed)
+    base_auc = roc_auc_score(y, proba_f1(model, X))
+    drops = {c: 0.0 for c in X.columns}
+    for _ in range(n_reps):
+        for c in X.columns:
+            Xp = X.copy()
+            Xp[c] = rng.permutation(Xp[c].to_numpy())
+            drops[c] += (base_auc - roc_auc_score(y, proba_f1(model, Xp))) / n_reps
+    imp = pd.Series(drops).sort_values(ascending=False)
+    return imp, base_auc
+
+
+def compare_models(candidatos, X=None, y=None, n_bins=10):
+    # candidatos: lista de {"nombre":..., "modelo": modelo_ya_entrenado, "X": ..., "y": ...}.
+    # X/y por candidato son opcionales: si no se pasan, se usa el X/y comun del llamado
+    # (sirve para mezclar modelos que necesitan distinta version de los datos, ej. arboles
+    # con NaN crudos vs logistic/random forest sobre una version imputada).
+    rows = []
+    for c in candidatos:
+        Xc = c.get("X", X)
+        yc = c.get("y", y)
+        proba = proba_f1(c["modelo"], Xc)
+        pred = (proba >= 0.5).astype(int)
+        cm = calibration_metrics(yc, proba, n_bins=n_bins)
+        rows.append({
+            "modelo": c["nombre"],
+            "accuracy": accuracy_score(yc, pred),
+            "roc_auc": roc_auc_score(yc, proba),
+            "brier": cm["brier"], "log_loss": cm["log_loss"],
+            "ece": cm["ece"], "mce": cm["mce"],
+        })
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# calibracion (antes en calibration.py)
+# ---------------------------------------------------------------------------
 
 def reliability_table(y_true, y_proba, n_bins=10, strategy="uniform"):
     # arma la tabla del reliability diagram: por cada bin, la confianza media
@@ -169,3 +246,70 @@ def compare_calibration(y_cal, p_cal, y_test, p_test, n_bins=10, strategy="unifo
 
     print(summary.to_string(index=False))
     return summary
+
+
+# ---------------------------------------------------------------------------
+# walk-forward (antes vivia en betting/__init__.py): mecanica generica de
+# backtest temporal de ventana expansiva, no especifica de apuestas. betting/
+# la reusa para construir las predicciones OOS sobre las que corre el PnL/CLV.
+# ---------------------------------------------------------------------------
+
+def walk_forward_predict(df, train_predict_fn, feats, date_col="event_date",
+                         n_blocks=5, seed=67, verbose=True):
+    # backtest de ventana expansiva. parte el dataset ordenado por fecha en n_blocks.
+    # para el bloque de prediccion k (1-indexado interno):
+    #   val   = bloque k-1   (early stopping + calibracion)
+    #   train = bloques 0..k-2
+    #   pred  = bloque k     (out-of-sample puro, nunca visto)
+    # para el primer bloque predecible (sin train propio) usa el bloque previo como
+    # train y val a la vez (degenerado, se avisa). concatena todas las predicciones OOS:
+    # cada pelea aparece una sola vez.
+    #
+    # train_predict_fn(train_df, val_df, pred_df, feats, seed) -> (p_pred, val_auc)
+    #   la define el notebook para replicar exactamente el setup de entrenamiento elegido.
+    #
+    # devuelve un DataFrame OOS (subset de df, mismo orden cronologico de prediccion)
+    # con una columna extra "p_oos" (prob calibrada de que gana f1) y "wf_block".
+    ds = df.sort_values(date_col).reset_index(drop=True)
+    n = len(ds)
+    bs = n // n_blocks
+    cuts = [i * bs for i in range(n_blocks)] + [n]
+    if verbose:
+        print(f"total peleas: {n} | bloques: {n_blocks} | peleas/bloque: ~{bs}")
+        for i in range(n_blocks):
+            blk = ds.iloc[cuts[i]:cuts[i + 1]]
+            print(f"  bloque {i}: {cuts[i]}-{cuts[i + 1] - 1} "
+                  f"({str(blk[date_col].min())[:10]} a {str(blk[date_col].max())[:10]}) {len(blk)} peleas")
+    pieces = []
+    for k in range(1, n_blocks):
+        pred_df = ds.iloc[cuts[k]:cuts[k + 1]].copy()
+        if k == 1:
+            train_df = ds.iloc[cuts[0]:cuts[1]].copy()
+            val_df = train_df
+            if verbose:
+                print(f"  aviso: bloque {k} usa el bloque previo como train y val (poca historia)")
+        else:
+            val_df = ds.iloc[cuts[k - 1]:cuts[k]].copy()
+            train_df = ds.iloc[cuts[0]:cuts[k - 1]].copy()
+        p_pred, val_auc = train_predict_fn(train_df, val_df, pred_df, feats, seed)
+        pred_df = pred_df.copy()
+        pred_df["p_oos"] = np.asarray(p_pred, float)
+        pred_df["wf_block"] = k
+        pieces.append(pred_df)
+        if verbose:
+            print(f"  bloque {k} (pred): {len(pred_df)} peleas | val auc={val_auc:.4f}")
+    oos = pd.concat(pieces, axis=0).reset_index(drop=True)
+    if verbose:
+        print(f"walk-forward: {len(oos)} peleas oos ({100 * len(oos) / n:.1f}% del dataset)")
+    return oos
+
+
+def date_mask(X_or_df, date_col, min_date=None, max_date=None):
+    # mascara booleana por rango de fechas, para recortar eras viejas del backtest.
+    d = pd.to_datetime(X_or_df[date_col])
+    m = np.ones(len(d), dtype=bool)
+    if min_date is not None:
+        m = m & (d >= pd.to_datetime(min_date)).to_numpy()
+    if max_date is not None:
+        m = m & (d <= pd.to_datetime(max_date)).to_numpy()
+    return m
