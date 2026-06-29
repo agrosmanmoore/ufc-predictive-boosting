@@ -1,0 +1,22 @@
+{
+  "run_id": "20260628_221846_modelo4_blend",
+  "timestamp": "20260628_221846",
+  "label": "modelo4_blend",
+  "model_type": "BlendModel",
+  "eval_set": "test",
+  "n_features": 117,
+  "accuracy": 0.64747,
+  "roc_auc": 0.70437,
+  "brier": 0.21856,
+  "log_loss": 0.62699,
+  "ece": 0.05226,
+  "params": "{\"tipo\": \"blend_soft_voting\", \"w_logit\": 0.55}",
+  "split_config": "{}",
+  "train_hash": "d3e8f0d7e8f4",
+  "train_shape": "13790x117",
+  "val_hash": "27657cfcdd9c",
+  "val_shape": "872x117",
+  "test_hash": "f193de7cc3b5",
+  "test_shape": "868x117",
+  "model_path": "model_runs\\20260628_221846_modelo4_blend\\model.joblib"
+}

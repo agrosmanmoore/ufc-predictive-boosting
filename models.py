@@ -150,6 +150,36 @@ class MajorityBaseline:
         return np.column_stack([1 - p, p])
 
 
+class BlendModel:
+    # ensamble por promedio ponderado de probabilidades (soft voting) de dos modelos
+    # YA ENTRENADOS: una logistic (sobre X imputado) y un xgboost (sobre X crudo).
+    # se auto-contiene la imputacion, asi predict_proba(X) recibe el X CRUDO igual que
+    # el resto de los modelos del proyecto y devuelve P(f1 gana) en 1-D.
+    # no entrena nada nuevo -> no agrega leakage; solo combina dos predict_proba.
+
+    def __init__(self, logit, xgb, medians, w=0.5):
+        self.logit = logit       # entrenado sobre X imputado (sin NaN)
+        self.xgb = xgb           # entrenado sobre X crudo (NaN nativos)
+        self.medians = medians   # medianas de train, para imputar la logistic
+        self.w = w               # peso de la logistic; (1-w) para xgboost
+
+    @staticmethod
+    def _proba_f1(model, X):
+        # P(gana f1) en 1-D, sea cual sea la forma que devuelva predict_proba
+        p = np.asarray(model.predict_proba(X))
+        return p[:, 1] if p.ndim == 2 else p
+
+    def predict_proba(self, X):
+        p_logit = self._proba_f1(self.logit, X.fillna(self.medians))
+        p_xgb = self._proba_f1(self.xgb, X)
+        return self.w * p_logit + (1.0 - self.w) * p_xgb
+
+    def score(self, X, y):
+        proba = self.predict_proba(X)
+        pred = (proba >= 0.5).astype(int)
+        return {"accuracy": accuracy_score(y, pred), "roc_auc": roc_auc_score(y, proba)}
+
+
 def save_artifact(path, model, calibrator, features, split_config, oos_predictions):
     # serializa el artefacto final del proyecto: el modelo elegido, su calibrador
     # isotonico, la lista de features que espera, la definicion del split usado para
