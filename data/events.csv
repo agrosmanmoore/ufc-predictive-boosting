@@ -275,8 +275,8 @@ a421465acbe59c77,UFC on FOX: Werdum vs Browne,2014-04-19,Orlando,Florida,USA,Fal
 b757c73f443d4fca,UFC Fight Night: Munoz vs Mousasi,2014-05-31,Berlin,,Germany,False
 1fcfc3709fe58151,UFC Fight Night: Henderson vs Khabilov,2014-06-07,Albuquerque,New Mexico,USA,False
 5b5307450405abf0,UFC 174: Johnson vs Bagautinov,2014-06-14,Vancouver,British Columbia,Canada,False
-ac9521250dc1a14c,UFC Fight Night: Te Huna vs Marquardt,2014-06-28,Auckland,,New Zealand,False
 c0ed7b208197e8de,UFC Fight Night: Swanson vs Stephens,2014-06-28,San Antonio,Texas,USA,False
+ac9521250dc1a14c,UFC Fight Night: Te Huna vs Marquardt,2014-06-28,Auckland,,New Zealand,False
 53adf5b845d91e4a,UFC 175: Weidman vs Machida,2014-07-05,Las Vegas,Nevada,USA,False
 1c5879330d42255f,The Ultimate Fighter: Team Edgar vs. Team Penn Finale,2014-07-06,Las Vegas,Nevada,USA,False
 79ded75550efc139,UFC Fight Night: Cowboy vs Miller,2014-07-16,Atlantic City,New Jersey,USA,False
@@ -290,8 +290,8 @@ fd7acf42bd6e7e95,UFC Fight Night: Bader vs Saint Preux,2014-08-16,Bangor,Maine,U
 a71feb7ea7592a71,UFC Fight Night: Bigfoot vs Arlovski,2014-09-13,Brasilia,Distrito Federal,Brazil,False
 2dea80c069847321,UFC Fight Night: Hunt vs Nelson,2014-09-20,Saitama,,Japan,False
 3bb030257966b022,UFC 178: Johnson vs Cariaso,2014-09-27,Las Vegas,Nevada,USA,False
-0313bf497de9c470,UFC Fight Night: MacDonald vs Saffiedine,2014-10-04,Halifax,Nova Scotia,Canada,False
 8dc4f34c1f50d00d,UFC Fight Night: Nelson vs Story,2014-10-04,Stockholm,,Sweden,False
+0313bf497de9c470,UFC Fight Night: MacDonald vs Saffiedine,2014-10-04,Halifax,Nova Scotia,Canada,False
 53f02bbc41d99432,UFC 179: Aldo vs Mendes 2,2014-10-25,Rio de Janeiro,,Brazil,False
 371a1c91b24dec2b,UFC Fight Night: Rockhold vs Bisping,2014-11-07,Sydney,New South Wales,Australia,False
 6ca68b636fbc1f18,UFC Fight Night 56: Shogun vs Saint Preux,2014-11-08,Uberlandia,Minas Gerais,Brazil,False
@@ -375,8 +375,8 @@ a196332ee4aa8a82,UFC Fight Night: Lineker vs. Dodson,2016-10-01,Portland,Oregon,
 154a6b3ffae264cd,UFC 204: Bisping vs. Henderson,2016-10-08,Manchester,England,United Kingdom,False
 6083f497c22cc075,UFC Fight Night: Dos Anjos vs. Ferguson,2016-11-05,Mexico City,Distrito Federal,Mexico,False
 4956f60b7fa57c1a,UFC 205: Alvarez vs McGregor,2016-11-12,New York City,New York,USA,False
-5cde96e0a1a1fffe,UFC Fight Night: Bader vs. Nogueira,2016-11-19,Sao Paulo,Sao Paulo,Brazil,False
 6810d8d2dd557cf9,UFC Fight Night: Mousasi vs. Hall 2,2016-11-19,Belfast,Northern Ireland,United Kingdom,False
+5cde96e0a1a1fffe,UFC Fight Night: Bader vs. Nogueira,2016-11-19,Sao Paulo,Sao Paulo,Brazil,False
 73e09f837f3b5ecc,UFC Fight Night: Whittaker vs. Brunson,2016-11-26,Melbourne,Victoria,Australia,False
 bd4389b71fdc0ce2,The Ultimate Fighter: Tournament of Champions Finale,2016-12-03,Las Vegas,Nevada,USA,False
 7139cd2ae4bf6a29,UFC Fight Night: Lewis vs. Abdurakhimov,2016-12-09,Albany,New York,USA,False
@@ -774,3 +774,8 @@ e60d773a0a42048a,UFC Fight Night: Sterling vs. Zalal,2026-04-25,Las Vegas,Nevada
 9eedac48b497de5a,UFC 328: Chimaev vs. Strickland,2026-05-09,Newark,New Jersey,USA,False
 73abb7a5c57fb443,UFC Fight Night: Allen vs. Costa,2026-05-16,Las Vegas,Nevada,USA,False
 1e75e6c9de99fa76,UFC Fight Night: Song vs. Figueiredo,2026-05-30,Macau,,China,False
+ba17afef01ed78b6,UFC Fight Night: Muhammad vs. Bonfim,2026-06-06,Las Vegas,Nevada,USA,False
+48544433372ecfa6,UFC Freedom 250,2026-06-14,Washington,DC,USA,False
+c8661e204c66f325,UFC Fight Night: Kape vs. Horiguchi,2026-06-20,Las Vegas,Nevada,USA,False
+31e1ea6fe6b682f8,UFC Fight Night: Fiziev vs. Torres,2026-06-27,Baku,,Azerbaijan,False
+fccb0fee256b7b4d,UFC 329: McGregor vs. Holloway 2,2026-07-11,Las Vegas,Nevada,USA,False

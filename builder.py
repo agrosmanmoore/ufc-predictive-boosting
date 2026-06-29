@@ -3,6 +3,7 @@ import warnings
 from pathlib import Path
 from typing import Optional
 
+import bs4
 import numpy as np
 import pandas as pd
 from ufcscraper.ufc_scraper import UFCScraper  # type: ignore
@@ -20,6 +21,135 @@ SCRAPED_DIR = DATA_DIR / "scraped"
 DATA_DIR.mkdir(exist_ok=True)
 SCRAPED_DIR.mkdir(exist_ok=True)
 
+# transporte: ufcstats ahora sirve un challenge JS de proof of work que requests
+# no puede pasar (devuelve una pagina "Checking your browser"). Parcheamos la capa
+# de fetch de ufcscraper. Probamos cloudscraper primero (rapido, funciona en
+# notebook); si no resuelve el challenge caemos a playwright (navegador real, hay
+# que correrlo como script desde la terminal, no desde Jupyter).
+
+WEB_URL = "http://www.ufcstats.com"
+_PROBE_URL = f"{WEB_URL}/statistics/events/completed?page=all"
+_CHALLENGE_MARKERS = ("Checking your browser", "<title>Loading")
+
+_transport_ready = False
+_pw_objs = {}
+
+
+def _looks_blocked(html):
+    if not html or len(html) < 5000:
+        return True
+    return any(m in html for m in _CHALLENGE_MARKERS)
+
+
+def _build_cloudscraper_transport():
+    import time
+
+    import cloudscraper
+
+    solver = cloudscraper.create_scraper(
+        browser={"browser": "chrome", "platform": "windows", "mobile": False}
+    )
+
+    try:
+        probe = solver.get(_PROBE_URL, timeout=30).text
+    except Exception:
+        probe = ""
+
+    if _looks_blocked(probe):
+        return None
+
+    def link_to_soup(url, session=None, delay=0):
+        if delay:
+            time.sleep(delay)
+        return bs4.BeautifulSoup(solver.get(url, timeout=30).text, "lxml")
+
+    def links_to_soups(urls, n_sessions=1, delay=0):
+        for url in urls:
+            if delay:
+                time.sleep(delay)
+            yield url, bs4.BeautifulSoup(solver.get(url, timeout=30).text, "lxml")
+
+    return link_to_soup, links_to_soups
+
+
+def _build_playwright_transport():
+    import time
+
+    from playwright.sync_api import sync_playwright
+
+    pw = sync_playwright().start()
+    browser = pw.chromium.launch(headless=True)
+    ctx = browser.new_context(
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+        )
+    )
+    page = ctx.new_page()
+    page.set_default_timeout(60000)
+
+    # mantener referencias vivas para que no las cierre el garbage collector
+    _pw_objs["pw"] = pw
+    _pw_objs["browser"] = browser
+    _pw_objs["ctx"] = ctx
+    _pw_objs["page"] = page
+
+    def get_html(url):
+        page.goto(url, wait_until="domcontentloaded")
+        try:
+            page.wait_for_function(
+                "!document.title.includes('Loading') && "
+                "!document.body.innerText.includes('Checking your browser')",
+                timeout=20000,
+            )
+        except Exception:
+            time.sleep(2)
+        return page.content()
+
+    def link_to_soup(url, session=None, delay=0):
+        if delay:
+            time.sleep(delay)
+        return bs4.BeautifulSoup(get_html(url), "lxml")
+
+    def links_to_soups(urls, n_sessions=1, delay=0):
+        for url in urls:
+            if delay:
+                time.sleep(delay)
+            yield url, bs4.BeautifulSoup(get_html(url), "lxml")
+
+    return link_to_soup, links_to_soups
+
+
+def _patch_modules(link_to_soup, links_to_soups):
+    # los modulos consumidores importan las funciones por nombre al cargarse,
+    # asi que hay que reemplazar el nombre en cada namespace, no solo en utils
+    import ufcscraper.event_scraper as e
+    import ufcscraper.fight_scraper as f
+    import ufcscraper.fighter_scraper as g
+    import ufcscraper.utils as u
+
+    for mod in (u, e, f, g):
+        if hasattr(mod, "link_to_soup"):
+            mod.link_to_soup = link_to_soup
+        if hasattr(mod, "links_to_soups"):
+            mod.links_to_soups = links_to_soups
+
+
+def _install_transport():
+    global _transport_ready
+    if _transport_ready:
+        return
+
+    transport = _build_cloudscraper_transport()
+    if transport is not None:
+        log.info("Transporte: cloudscraper resolvio el challenge")
+    else:
+        log.info("Transporte: cloudscraper no alcanzo, usando playwright")
+        transport = _build_playwright_transport()
+
+    _patch_modules(*transport)
+    _transport_ready = True
+
 
 def _save(df, name):
     path = DATA_DIR / name
@@ -29,6 +159,7 @@ def _save(df, name):
 
 
 def _scraper():
+    _install_transport()
     return UFCScraper(data_folder=SCRAPED_DIR, n_sessions=1, delay=0.3)
 
 
@@ -91,9 +222,9 @@ def build_events():
     return _save(df, "events.csv")
 
 
-def build_fights():
+def build_fights(get_all_events=False):
     log.info("=== build_fights ===")
-    _scraper().scrape_fights()
+    _scraper().scrape_fights(get_all_events=get_all_events)
 
     df = pd.read_csv(SCRAPED_DIR / "fight_data.csv", dtype=str)
 
@@ -189,6 +320,7 @@ def build_odds():
 
     return _save(df, "odds.csv")
 
+
 def build_dataset():
     log.info("=== build_dataset ===")
 
@@ -247,13 +379,13 @@ def build_dataset():
     return _save(df, "dataset.csv")
 
 
-def build_all(include_odds=True):
+def build_all(include_odds=True, get_all_events=False):
     log.info("UFC Dataset Builder - build_all")
 
     results = {}
     results["fighters"] = build_fighters()
     results["events"] = build_events()
-    results["fights"] = build_fights()
+    results["fights"] = build_fights(get_all_events=get_all_events)
     results["rounds"] = build_rounds()
 
     if include_odds:
@@ -276,19 +408,23 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="UFC Dataset Builder")
     parser.add_argument("--odds", action="store_true")
+    parser.add_argument("--all-events", action="store_true",
+                        help="re-revisa todos los eventos para tapar peleas faltantes")
     parser.add_argument("--only", choices=["fighters", "events", "fights",
                                             "rounds", "odds", "dataset"])
     args = parser.parse_args()
 
     if args.only:
-        fn_map = {
-            "fighters": build_fighters,
-            "events": build_events,
-            "fights": build_fights,
-            "rounds": build_rounds,
-            "odds": build_odds,
-            "dataset": build_dataset,
-        }
-        fn_map[args.only]()
+        if args.only == "fights":
+            build_fights(get_all_events=args.all_events)
+        else:
+            fn_map = {
+                "fighters": build_fighters,
+                "events": build_events,
+                "rounds": build_rounds,
+                "odds": build_odds,
+                "dataset": build_dataset,
+            }
+            fn_map[args.only]()
     else:
-        build_all(include_odds=args.odds)
+        build_all(include_odds=args.odds, get_all_events=args.all_events)
