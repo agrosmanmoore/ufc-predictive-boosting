@@ -820,7 +820,7 @@ def plot_walkforward_lindo(oos, best, y_col="fighter_1_won", drop_block1=True,
     fig.suptitle(titulo, fontsize=14, y=1.02)
     plt.tight_layout()
     plt.show()
-    return fig
+    # return fig
 
 
 def plot_placebo(real_lift, null_lifts, show=True):
