@@ -25,7 +25,7 @@ class XGBoostModel:
         self.model = XGBClassifier(
             n_estimators=self.n_estimators,
             early_stopping_rounds=self.early_stopping_rounds,
-            eval_metric=["auc", "logloss", "error"],
+            eval_metric=["logloss", "error", "auc"],
             random_state=self.seed,
             **self.params,
         )
