@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from scipy import stats
+from sklearn.metrics import accuracy_score, roc_auc_score
 
 # walk_forward_predict/date_mask son mecanica generica de backtest temporal (no especifica
 # de apuestas) y viven en evaluation.py; se reusan aca para construir las predicciones OOS.
@@ -546,6 +547,89 @@ def run_clv(oos, best, y_col="winner", target_is_f1=True, slippage=0.0, mask=Non
     return bets, base
 
 
+# veredicto sobre el test reservado (usado por final_evaluation.ipynb, Seccion 2b): la
+# unica pasada de apuestas sobre holdout, con la estrategia ya congelada en betting.ipynb.
+# separado de run_clv porque aca las 2 metricas son primarias (fijadas de antemano, no
+# diagnostico) y el resultado se empaqueta para viajar a las conclusiones (Seccion 5).
+
+def run_test_holdout(test_bet, best, y_col="fighter_1_won"):
+    # test_bet: frame de test ya con odds pegadas (add_odds_features) y "p_oos" calculado
+    # con el modelo + calibrador de produccion. corre la estrategia congelada, mide las
+    # 2 metricas primarias (lift de clv_prob global y PnL con bootstrap por bloques) y
+    # junta el contexto (PnL a stake plano, lift por subgrupo favorito/underdog).
+    bets_test, n_placed = bet_table(
+        test_bet["p_oos"].to_numpy(), test_bet, line="open",
+        edge=float(best["edge"]), stake=best["stake"], min_prior_fights=int(best["min_hist"]),
+    )
+    base_test = baseline_vs_model(bets_test, test_bet, min_prior_fights=int(best["min_hist"]))
+    lift_row = base_test[base_test["grupo"] == "global"].iloc[0]
+
+    res_pnl_test, _ = run_pnl(test_bet, best, y_col=y_col, boot="block",
+                              label="TEST (holdout, unica pasada)")
+    res_pnl_flat, _ = run_pnl(test_bet, {**best, "stake": "flat"}, y_col=y_col,
+                              boot="block", label="TEST PnL flat (chequeo)")
+
+    results = {
+        "n_peleas_test": int(len(test_bet)), "n_apuestas": int(n_placed),
+        "clv_prob_lift_global": {"lift": float(lift_row["cp_lift"]),
+                                 "ic95_lo": float(lift_row["cp_lift_lo"]),
+                                 "ic95_hi": float(lift_row["cp_lift_hi"]),
+                                 "sig": lift_row["sig_cp"]},
+        "pnl": res_pnl_test, "pnl_flat": res_pnl_flat, "baseline_vs_model": base_test,
+    }
+    return bets_test, base_test, results
+
+
+def holdout_verdict_table(results):
+    # tabla de las 2 metricas primarias del veredicto de test, fijadas de antemano
+    # (Seccion 2b): una fila por metrica, con su IC95 y el veredicto de significancia.
+    cl, pt = results["clv_prob_lift_global"], results["pnl"]
+    rows = [
+        {"metrica": "lift clv_prob (global, modelo vs baseline)", "valor": cl["lift"],
+         "ic95_lo": cl["ic95_lo"], "ic95_hi": cl["ic95_hi"], "veredicto": cl["sig"]},
+        {"metrica": "PnL (estrategia comprometida, boot block)", "valor": pt["pnl"],
+         "ic95_lo": pt["ic95_lo"], "ic95_hi": pt["ic95_hi"], "veredicto": pt["veredicto"]},
+    ]
+    return pd.DataFrame(rows).set_index("metrica").round(4)
+
+
+def holdout_stake_comparison(results):
+    # PnL con la estrategia congelada (kelly) vs el chequeo a stake plano, lado a lado.
+    cols = ["bets", "pnl", "roi", "drawdown", "ic95_lo", "ic95_hi", "veredicto"]
+    rows = [
+        {"stake": "kelly", **{c: results["pnl"][c] for c in cols}},
+        {"stake": "flat", **{c: results["pnl_flat"][c] for c in cols}},
+    ]
+    return pd.DataFrame(rows).set_index("stake")
+
+
+# comparacion entre arquitecturas de modelo (usado por betting_nuevo.ipynb, Seccion 8): aplica
+# la MISMA estrategia congelada (elegida en la Seccion 2 con las probabilidades del modelo de
+# produccion) a las probabilidades de cada arquitectura candidata sobre su propio walk-forward.
+# la regla de apuesta y el universo de peleas quedan fijos, asi que la diferencia entre filas es
+# atribuible a la arquitectura y no a que cada una eligio su propia estrategia.
+
+def architecture_summary(oos, best, y_col="fighter_1_won", label=None):
+    p = oos["p_oos"].to_numpy()
+    y = oos[y_col].to_numpy()
+
+    bets, n_placed = bet_table(p, oos, line="open", edge=float(best["edge"]), stake=best["stake"],
+                               min_prior_fights=int(best["min_hist"]))
+    base = baseline_vs_model(bets, oos, min_prior_fights=int(best["min_hist"]))
+    lift_row = base[base["grupo"] == "global"].iloc[0]
+    res_pnl, _ = run_pnl(oos, best, y_col=y_col, boot="block", label=label or "arquitectura")
+
+    return {
+        "modelo": label, "n_peleas": len(oos),
+        "accuracy": round(accuracy_score(y, (p >= 0.5).astype(int)), 4),
+        "roc_auc": round(roc_auc_score(y, p), 4),
+        "apuestas": n_placed, "pnl": res_pnl["pnl"], "roi": res_pnl["roi"],
+        "pnl_veredicto": res_pnl["veredicto"],
+        "clv_prob_lift": lift_row["cp_lift"], "clv_prob_sig": lift_row["sig_cp"],
+        "beat_close": lift_row["bc_modelo"],
+    }
+
+
 # controles de robustez (placebo, slippage, semillas)
 
 def placebo_control(p_real, X, best, n_reps=200, mode="shuffle", seed=SEED):
@@ -836,4 +920,4 @@ def plot_placebo(real_lift, null_lifts, show=True):
     plt.tight_layout()
     if show:
         plt.show()
-    return fig
+    # return fig

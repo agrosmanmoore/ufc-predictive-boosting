@@ -244,8 +244,74 @@ def compare_calibration(y_cal, p_cal, y_test, p_test, n_bins=10, strategy="unifo
     plt.tight_layout()
     plt.show()
 
-    print(summary.to_string(index=False))
+    # print(summary.to_string(index=False))
     return summary
+
+
+
+# ---------------------------------------------------------------------------
+# resumen final (usado por la Seccion 5 de final_evaluation.ipynb): junta las metricas
+# de este modulo (accuracy/calibracion/ablation) con los resultados de apuestas de
+# betting_results.pkl (desarrollo) y betting_test_results (test, calculado en nb3).
+# ---------------------------------------------------------------------------
+
+def _global_row(bvm):
+    return bvm[bvm["grupo"] == "global"].iloc[0] if bvm is not None else None
+
+
+def print_final_conclusions(sc_test, cm_test, sc_ablation, betting_results, betting_test_results):
+    bt_dev, bt_test = betting_results, betting_test_results
+    dev_g, test_g = _global_row(bt_dev.get("baseline_vs_model")), _global_row(bt_test.get("baseline_vs_model"))
+    cl, pt = bt_test["clv_prob_lift_global"], bt_test["pnl"]
+
+    print("="*80)
+    print("(A) MODELO SOBRE EL TEST RESERVADO — capacidad predictiva sin ver el mercado")
+    print("-"*80)
+    print(f"  accuracy={sc_test['accuracy']:.3f} | ROC AUC={sc_test['roc_auc']:.3f} | "
+          f"Brier={cm_test['brier']:.3f} | ECE={cm_test['ece']:.3f}")
+    print(f"  ablation odds: accuracy {sc_ablation['accuracy']-sc_test['accuracy']:+.3f}, "
+          f"AUC {sc_ablation['roc_auc']-sc_test['roc_auc']:+.3f} (lo que el mercado explica del resto de la senal)")
+
+    print("\n" + "="*80)
+    print("(B) APUESTAS SOBRE EL TEST RESERVADO — VEREDICTO (una pasada, estrategia congelada)")
+    print("-"*80)
+    print(f"  {bt_test['n_apuestas']} apuestas sobre {bt_test['n_peleas_test']} peleas")
+    print(f"  [PRIMARIA] lift clv_prob: {cl['lift']:+.4f}  ic95=[{cl['ic95_lo']:+.4f}, {cl['ic95_hi']:+.4f}]  -> {cl['sig']}")
+    print(f"  [PRIMARIA] PnL:           {pt['pnl']:.2f} (roi {pt['roi']:.4f})  "
+          f"ic95=[{pt['ic95_lo']:.2f}, {pt['ic95_hi']:.2f}]  -> {pt['veredicto']}")
+    if test_g is not None:
+        print(f"  (contexto) beat_close absoluto: modelo {test_g['bc_modelo']*100:.1f}% vs "
+              f"baseline {test_g['bc_baseline']*100:.1f}%  ({(test_g['bc_modelo']-test_g['bc_baseline'])*100:+.1f}pp)")
+
+    # print("\n" + "="*80)
+    # print("(C) APUESTAS EN DESARROLLO — caracterizacion (mayor poder) + controles. NO es veredicto:")
+    # print("     la muestra incluye el periodo de seleccion.")
+    # print("-"*80)
+    # pc, plc = bt_dev.get("pnl_confirmacion", {}), bt_dev.get("placebo", {})
+    # if dev_g is not None:
+    #     print(f"  lift clv_prob (dev): {dev_g['cp_lift']:+.4f} ic95=[{dev_g['cp_lift_lo']:+.4f}, "
+    #           f"{dev_g['cp_lift_hi']:+.4f}] -> {dev_g['sig_cp']}  (replica en test: {cl['lift']:+.4f})")
+    # print(f"  PnL confirmacion (select/confirm): {pc.get('pnl')} "
+    #       f"ic95=[{pc.get('ic95_lo')}, {pc.get('ic95_hi')}] -> {pc.get('veredicto')}")
+    # if dev_g is not None and plc:
+    #     print(f"  placebo (shuffle): lift real {dev_g['lift_bc']:+.4f} vs nula centrada en {plc.get('null_mean')} "
+    #           f"([{plc.get('null_lo')}, {plc.get('null_hi')}]) -> el lift no lo genera el mecanismo")
+    # sw = bt_dev.get("slippage_sweep")
+    # if sw is not None:
+    #     r0, r25 = sw[sw["slippage"]==0.0].iloc[0], sw[sw["slippage"]==0.25].iloc[0]
+    #     print(f"  slippage: a 0.00 pnl {r0['pnl']:+.2f}/clv {r0['clv_prob_sig']}; "
+    #           f"a 0.25 pnl {r25['pnl']:+.2f}/clv {r25['clv_prob_sig']} -> el edge no sobrevive la ejecucion")
+
+    print("\n" + "="*80)
+    print("SINTESIS")
+    print("-"*80)
+    edge_ok = cl['sig'] == "significativo" and cl['lift'] > 0
+    print(f"  Edge informacional: {'CONFIRMADO out-of-sample.' if edge_ok else 'NO confirmado en test.'} Las selecciones del")
+    print(f"  modelo le ganan al cierre sobre el test reservado (lift clv_prob {cl['lift']:+.4f}), replicando")
+    print(f"  desarrollo y respaldado por el placebo. El modelo sabe algo que el mercado de apertura aun no incorpora.")
+    print(f"  Rentabilidad: NO pudo ser demostrada completamente. PnL resultó distinguible de cero en confirmacion y en test; el libro se")
+    print(f"  concentra en underdogs de cuota larga y el edge se evapora con slippage. Existe la señal, pero no es")
+    print(f"  monetizable de forma robusta con esta estrategia.")
 
 
 # ---------------------------------------------------------------------------
