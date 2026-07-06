@@ -123,11 +123,29 @@ def cargar_df_y_config(ruta_dataset, ruta_artifact):
     return df, feats, best_config
 
 
+def _agregar_medias(X_all, df_sorted, feats):
+    # reconstruye las columnas media_X de la reparametrizacion de modelo_final,
+    # que no existen en dataset_features.csv; sin esto el reindex las llena de ceros
+    faltantes = 0
+    for f in feats:
+        if f.startswith("media_") and f not in X_all.columns:
+            base = f[len("media_"):]
+            c1, c2 = f"f1_{base}", f"f2_{base}"
+            if c1 in df_sorted.columns and c2 in df_sorted.columns:
+                X_all[f] = (pd.to_numeric(df_sorted[c1], errors="coerce") + pd.to_numeric(df_sorted[c2], errors="coerce")) / 2
+            else:
+                faltantes += 1
+    if faltantes:
+        print(f"aviso: {faltantes} columnas media_ sin par f1/f2 en el dataset, quedan en cero")
+    return X_all
+
+
 def preparar_y_entrenar(df, feats, best_config, target, test_n, seed):
     # encodea todo junto para que las dummies sean consistentes, dropea identificadores
     df_sorted = df.sort_values("event_date").reset_index(drop=True)
     drop = [c for c in utils.DEFAULT_DROP if c in df_sorted.columns]
     X_all = pd.get_dummies(df_sorted.drop(columns=drop))
+    X_all = _agregar_medias(X_all, df_sorted, feats)
     X_all = X_all.reindex(columns=feats, fill_value=0)
     y_all = df_sorted[target].astype(int)
 
@@ -267,7 +285,7 @@ def crop_portrait(img, target_ratio=0.66):
 
 def prettify_feature(feat):
     base = feat
-    for p in ("diff_", "f1_", "f2_"):
+    for p in ("diff_", "media_", "f1_", "f2_"):
         if base.startswith(p):
             base = base[len(p):]
             break
@@ -281,6 +299,8 @@ def prettify_feature(feat):
 def resolve_pair_columns(feat, df_columns):
     if feat.startswith("diff_"):
         base = feat[5:]
+    elif feat.startswith("media_"):
+        base = feat[6:]
     elif feat.startswith(("f1_", "f2_")):
         base = feat[3:]
     else:
@@ -319,6 +339,19 @@ def axis_points(scores, R):
 
 
 # dibujo
+
+def _mut_aspect(ax):
+    # FancyBboxPatch redondea en coordenadas de datos: en un axes no cuadrado las
+    # esquinas salen elipticas. esto devuelve el mutation_aspect que las hace circulares
+    fig = ax.get_figure()
+    bb = ax.get_position()
+    w = bb.width * fig.get_figwidth()
+    h = bb.height * fig.get_figheight()
+    (xa, xb), (ya, yb) = ax.get_xlim(), ax.get_ylim()
+    sx = w / abs(xb - xa)
+    sy = h / abs(yb - ya)
+    return sx / sy
+
 
 def _radial_img(c_in, c_out, n=256, power=1.0):
     y, x = np.mgrid[0:n, 0:n]
@@ -397,13 +430,15 @@ def gradient_polygon(ax, pts, c_lo, c_hi, alpha, edge):
 
 def draw_photo(ax, img, name, c_lo, c_hi):
     ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis("off")
+    asp = _mut_aspect(ax)
     bx, by, bw, bh = 0.07, 0.20, 0.86, 0.72
     ax.add_patch(FancyBboxPatch((bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=0.05",
-                                facecolor=COL_PANEL, edgecolor="none", zorder=0))
+                                mutation_aspect=asp, facecolor=COL_PANEL, edgecolor="none", zorder=0))
     if img is not None:
         img = crop_portrait(img, target_ratio=0.66)
         im = ax.imshow(img, extent=(bx, bx + bw, by, by + bh), aspect="auto", zorder=1)
-        clip = FancyBboxPatch((bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=0.05", transform=ax.transData)
+        clip = FancyBboxPatch((bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=0.05",
+                              mutation_aspect=asp, transform=ax.transData)
         ax.add_patch(clip); clip.set_visible(False)
         im.set_clip_path(clip)
     else:
@@ -412,10 +447,9 @@ def draw_photo(ax, img, name, c_lo, c_hi):
         ax.text(0.5, 0.50, "sin foto", ha="center", va="center", fontsize=9, color=c_hi, zorder=2)
     for lw, al in [(7.0, 0.15), (2.6, 1.0)]:
         ax.add_patch(FancyBboxPatch((bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=0.05",
-                                    facecolor="none", edgecolor=c_hi, linewidth=lw, alpha=al, zorder=3))
-    ax.add_patch(FancyBboxPatch((0.10, 0.045), 0.80, 0.105, boxstyle="round,pad=0,rounding_size=0.04",
-                                facecolor=c_lo, edgecolor="none", zorder=4))
-    ax.plot([0.10, 0.90], [0.150, 0.150], color=c_hi, linewidth=1.6, alpha=0.9, zorder=5)
+                                    mutation_aspect=asp, facecolor="none", edgecolor=c_hi, linewidth=lw, alpha=al, zorder=3))
+    ax.add_patch(FancyBboxPatch((0.10, 0.045), 0.80, 0.105, boxstyle="round,pad=0,rounding_size=0.045",
+                                mutation_aspect=asp, facecolor=c_lo, edgecolor="none", zorder=4))
     ax.text(0.5, 0.097, name.upper(), ha="center", va="center", fontsize=11, fontweight="bold", color="white", zorder=5)
 
 
@@ -428,9 +462,13 @@ def render_fight_card(meta_row, df_ref, feats, sv, row, target,
     p_win = p1 if pred_f1 else 1 - p1
     badge_col = COL_RED if pred_f1 else "#4a4444"
     name_col = F1_HI if pred_f1 else F2_HI
-    ok = bool(row["acierto"])
-    estado = "ACIERTO" if ok else "FALLO"
-    estado_col = COL_OK if ok else COL_BAD
+    if "acierto" in row.index and pd.notna(row.get("real", np.nan)):
+        ok = bool(row["acierto"])
+        estado = "ACIERTO" if ok else "FALLO"
+        estado_col = COL_OK if ok else COL_BAD
+    else:
+        estado = "PENDIENTE"
+        estado_col = COL_MUTED
     fecha = str(row["fecha"]) if "fecha" in row else str(pd.Timestamp(meta_row["event_date"]).date())
 
     orden = np.argsort(np.abs(sv))[::-1][:top_k]
@@ -480,23 +518,23 @@ def render_fight_card(meta_row, df_ref, feats, sv, row, target,
 
     head = fig.add_axes([0.0, 0.82, 1.0, 0.16])
     head.axis("off"); head.set_xlim(0, 1); head.set_ylim(0, 1)
-    head.add_patch(FancyBboxPatch((0.12, 0.10), 0.76, 0.76, boxstyle="round,pad=0,rounding_size=0.10",
-                                  facecolor=COL_PANEL, edgecolor=COL_EDGE, linewidth=1.4))
-    head.add_patch(FancyBboxPatch((0.12, 0.10), 0.012, 0.76, boxstyle="round,pad=0,rounding_size=0.006",
-                                  facecolor=COL_RED, edgecolor="none"))
-    for lw, al in [(6.0, 0.18), (0.0, 0.0)]:
-        head.add_patch(FancyBboxPatch((0.150, 0.24), 0.095, 0.50, boxstyle="round,pad=0,rounding_size=0.06",
-                                      facecolor="none", edgecolor=badge_col, linewidth=lw, alpha=al))
-    head.add_patch(FancyBboxPatch((0.150, 0.24), 0.095, 0.50, boxstyle="round,pad=0,rounding_size=0.06",
-                                  facecolor=badge_col, edgecolor="none"))
+    asp_h = _mut_aspect(head)
+    head.add_patch(FancyBboxPatch((0.12, 0.10), 0.76, 0.76, boxstyle="round,pad=0,rounding_size=0.022",
+                                  mutation_aspect=asp_h, facecolor=COL_PANEL, edgecolor=COL_EDGE, linewidth=1.4))
+    head.add_patch(FancyBboxPatch((0.12, 0.10), 0.012, 0.76, boxstyle="round,pad=0,rounding_size=0.005",
+                                  mutation_aspect=asp_h, facecolor=COL_RED, edgecolor="none"))
+    head.add_patch(FancyBboxPatch((0.150, 0.24), 0.095, 0.50, boxstyle="round,pad=0,rounding_size=0.012",
+                                  mutation_aspect=asp_h, facecolor="none", edgecolor=badge_col, linewidth=6.0, alpha=0.18))
+    head.add_patch(FancyBboxPatch((0.150, 0.24), 0.095, 0.50, boxstyle="round,pad=0,rounding_size=0.012",
+                                  mutation_aspect=asp_h, facecolor=badge_col, edgecolor="none"))
     head.text(0.1975, 0.50, f"{p_win:.0%}", ha="center", va="center", fontsize=16, fontweight="bold", color="white")
     head.text(0.265, 0.65, "GANADOR PREDICHO", ha="left", va="center", fontsize=8.5, color=COL_MUTED, fontweight="bold")
     head.text(0.265, 0.38, winner.upper(), ha="left", va="center", fontsize=18, fontweight="bold", color=name_col)
-    head.add_patch(FancyBboxPatch((0.755, 0.52), 0.105, 0.26, boxstyle="round,pad=0,rounding_size=0.05",
-                                  facecolor="none", edgecolor=estado_col, linewidth=1.6))
-    head.text(0.8075, 0.65, estado, ha="center", va="center", fontsize=10.5, fontweight="bold", color=estado_col)
-    head.text(0.86, 0.34, f"{f1} vs {f2}", ha="right", va="center", fontsize=9.5, color=COL_TEXT)
-    head.text(0.86, 0.18, fecha, ha="right", va="center", fontsize=8.5, color=COL_MUTED)
+    head.add_patch(FancyBboxPatch((0.745, 0.52), 0.105, 0.26, boxstyle="round,pad=0,rounding_size=0.009",
+                                  mutation_aspect=asp_h, facecolor="none", edgecolor=estado_col, linewidth=1.6))
+    head.text(0.7975, 0.65, estado, ha="center", va="center", fontsize=10.5, fontweight="bold", color=estado_col)
+    head.text(0.85, 0.38, f"{f1} vs {f2}", ha="right", va="center", fontsize=9.5, color=COL_TEXT)
+    head.text(0.85, 0.23, fecha, ha="right", va="center", fontsize=8.5, color=COL_MUTED)
 
     if out_path:
         fig.savefig(out_path, facecolor=COL_BG, bbox_inches="tight")
@@ -519,3 +557,212 @@ def generar_tarjetas(resultados, meta_s, df_sorted, feats, shap_vals, target,
         paths.append(out)
     print(f"listas {len(paths)} tarjetas en {out_dir}")
     return paths
+
+
+# prediccion de eventos futuros
+
+def _norm_nombre(s):
+    s = strip_accents(str(s)).lower()
+    return "".join(c for c in s if c.isalpha())
+
+
+def _clave_tokens(s):
+    # clave insensible al orden de las palabras: "Wang Cong" y "Cong Wang" dan lo mismo
+    return "".join(sorted(_norm_nombre(t) for t in str(s).split()))
+
+
+def _indexar_peleadores(df_raw):
+    # ultima aparicion de cada peleador en el dataset crudo, con atributos estaticos
+    regs = []
+    for side, fid_col in [("f1", "fighter_1_id"), ("f2", "fighter_2_id")]:
+        sub = pd.DataFrame({
+            "name": df_raw[f"{side}_name"],
+            "dob": df_raw[f"{side}_dob"],
+            "stance": df_raw[f"{side}_stance"],
+            "height_cm": df_raw[f"{side}_height_cm"],
+            "reach_cm": df_raw[f"{side}_reach_cm"],
+            "weight_lbs": df_raw[f"{side}_weight_lbs"],
+            "fighter_id": df_raw[fid_col],
+            "event_date": df_raw["event_date"],
+        })
+        regs.append(sub)
+    todos = pd.concat(regs, ignore_index=True).sort_values("event_date")
+    idx = {}
+    idx_tok = {}
+    for _, r in todos.iterrows():
+        idx[_norm_nombre(r["name"])] = r
+        idx_tok[_clave_tokens(r["name"])] = r
+    return idx, idx_tok
+
+
+def construir_features_evento(peleas, event_date, ruta_dataset="data/dataset.csv",
+                              ruta_fights="data/fights.csv", ruta_rounds="data/rounds.csv",
+                              aliases=None):
+    # inyecta las peleas futuras como filas sinteticas en el dataset crudo y corre
+    # el mismo pipeline de feature engineering de modelo_final. como las features son
+    # todas "before", el pipeline les calcula el estado actual de cada peleador sin
+    # leakage. los ratings pre-pelea se registran antes de usar el resultado, asi que
+    # el placeholder fighter_1_won=0 nunca contamina las features.
+    import feature_engineering as fe
+
+    ali = {_norm_nombre(k): v for k, v in (aliases or {}).items()}
+
+    df = pd.read_csv(ruta_dataset, parse_dates=["event_date"])
+    fights = pd.read_csv(ruta_fights)
+    rounds = pd.read_csv(ruta_rounds)
+    df = df[(df["draw"] == 0) & (df["no_contest"] == 0)].reset_index(drop=True)
+    fecha = pd.Timestamp(event_date)
+    print(f"ultimo evento en el dataset: {df['event_date'].max().date()} | evento a predecir: {fecha.date()}")
+
+    idx, idx_tok = _indexar_peleadores(df)
+
+    def buscar(nombre):
+        # prueba el nombre tal cual, despues el alias, y por ultimo la clave
+        # insensible al orden de palabras; el alias nunca pisa un match exacto
+        candidatos = [nombre]
+        if _norm_nombre(nombre) in ali:
+            candidatos.append(ali[_norm_nombre(nombre)])
+        for c in candidatos:
+            r = idx.get(_norm_nombre(c))
+            if r is not None:
+                return r
+        for c in candidatos:
+            r = idx_tok.get(_clave_tokens(c))
+            if r is not None:
+                return r
+        return None
+
+    filas = []
+    for j, p in enumerate(peleas):
+        r1, r2 = buscar(p["f1"]), buscar(p["f2"])
+        if r1 is None or r2 is None:
+            falta = [n for n, r in [(p["f1"], r1), (p["f2"], r2)] if r is None]
+            print(f"salteada {p['f1']} vs {p['f2']}: sin historial en el dataset para {falta}")
+            continue
+        fila = {
+            "fight_id": f"evento_{j:02d}",
+            "event_date": fecha,
+            "weight_class": p["weight_class"],
+            "num_rounds": p.get("num_rounds", 3),
+            "fighter_1_id": r1["fighter_id"],
+            "fighter_2_id": r2["fighter_id"],
+            "fighter_1_won": 0,
+            "ko_win": 0, "sub_win": 0, "decision_win": 0,
+            "draw": 0, "no_contest": 0,
+            "total_fight_seconds": 0, "finish_round": np.nan,
+        }
+        for side, r in [("f1", r1), ("f2", r2)]:
+            fila[f"{side}_name"] = r["name"]
+            fila[f"{side}_dob"] = r["dob"]
+            fila[f"{side}_stance"] = r["stance"]
+            fila[f"{side}_height_cm"] = r["height_cm"]
+            fila[f"{side}_reach_cm"] = r["reach_cm"]
+            fila[f"{side}_weight_lbs"] = r["weight_lbs"]
+        filas.append(fila)
+
+    if not filas:
+        raise ValueError("ninguna pelea del evento pudo matchearse contra el dataset")
+    print(f"peleas inyectadas: {len(filas)} de {len(peleas)}")
+
+    df = pd.concat([df, pd.DataFrame(filas)], ignore_index=True)
+
+    long_df = fe.build_long_df(fights, rounds, df)
+    df = fe.add_age_at_fight(df)
+    df = fe.add_stance_dummies(df)
+    df = fe.add_physical_diff(df)
+    df = fe.add_record_features(df, long_df)
+    df = fe.add_streak(df, long_df)
+    df = fe.add_days_since_last_fight(df, long_df)
+    df = fe.add_frame_features(df, division_col="weight_class")
+    df = fe.add_division_change(df, division_col="weight_class")
+    df = fe.add_striking_features(df, long_df)
+    df = fe.add_grappling_features(df, long_df)
+    df = fe.add_all_ratings(df, rounds)
+    df = fe.add_matchup_features(df)
+    df = fe.add_diffs(df)
+    df = fe.drop_redundant_raw(df)
+    return df
+
+
+def _a_espacio_modelo(df):
+    # replica la seccion 7 de modelo_final: sin glicko2 y tripletes f1/f2/diff a (diff, media)
+    df = df.drop(columns=[c for c in df.columns if "glicko2" in c])
+    excluir = {"total_fights_before"}
+    tripletes = sorted(
+        c[len("diff_"):] for c in df.columns
+        if c.startswith("diff_")
+        and f"f1_{c[len('diff_'):]}" in df.columns
+        and f"f2_{c[len('diff_'):]}" in df.columns
+        and c[len("diff_"):] not in excluir
+    )
+    for base in tripletes:
+        df[f"media_{base}"] = (df[f"f1_{base}"] + df[f"f2_{base}"]) / 2
+    df = df.drop(columns=[f"{p}_{b}" for b in tripletes for p in ("f1", "f2")])
+    return df
+
+
+def _matriz(frame, feats):
+    X = frame.reindex(columns=feats, fill_value=0)
+    return X.apply(pd.to_numeric, errors="coerce")
+
+
+def _p1(model, X):
+    p = np.asarray(model.predict_proba(X))
+    return p[:, 1] if p.ndim == 2 else p
+
+
+def predecir_evento(df_fe, feats, best_config, target, seed, val_frac=0.1):
+    # replica train_predict_fn de modelo_final: xgboost + logistic en blend 50/50,
+    # calibrado con isotonica sobre el ultimo tramo de validacion temporal.
+    # el shap de las tarjetas sale del componente xgboost del blend.
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.isotonic import IsotonicRegression
+    from sklearn.metrics import roc_auc_score
+
+    df_m = _a_espacio_modelo(df_fe.copy())
+    es_futura = df_m["fight_id"].astype(str).str.startswith("evento_")
+    hist = df_m[~es_futura].sort_values("event_date").reset_index(drop=True)
+    futu = df_m[es_futura].reset_index(drop=True)
+
+    n = len(hist)
+    fit_end = n - int(n * val_frac)
+    X_tr = _matriz(hist.iloc[:fit_end], feats)
+    X_va = _matriz(hist.iloc[fit_end:], feats)
+    X_pr = _matriz(futu, feats)
+    y_tr = hist.iloc[:fit_end][target].astype(int).to_numpy()
+    y_va = hist.iloc[fit_end:][target].astype(int).to_numpy()
+
+    xgb = XGBoostModel(params=best_config, seed=seed)
+    xgb.fit(X_tr, y_tr, X_va, y_va)
+    med = X_tr.median()
+    logit = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000, C=1.0))
+    logit.fit(X_tr.fillna(med), y_tr)
+
+    def proba(X):
+        return 0.5 * logit.predict_proba(X.fillna(med))[:, 1] + 0.5 * _p1(xgb, X)
+
+    iso = IsotonicRegression(out_of_bounds="clip")
+    iso.fit(proba(X_va), y_va)
+    auc_va = roc_auc_score(y_va, proba(X_va))
+    p = iso.transform(proba(X_pr))
+
+    inner = _resolve_xgb(xgb)
+    explainer = shap.TreeExplainer(inner)
+    shap_vals = explainer.shap_values(X_pr)
+    if isinstance(shap_vals, list):
+        shap_vals = shap_vals[1]
+
+    meta_fe = df_fe[df_fe["fight_id"].astype(str).str.startswith("evento_")].reset_index(drop=True)
+    df_ref = df_fe[~df_fe["fight_id"].astype(str).str.startswith("evento_")].reset_index(drop=True)
+
+    resultados = pd.DataFrame({
+        "fecha": meta_fe["event_date"].dt.date,
+        "f1": meta_fe["f1_name"],
+        "f2": meta_fe["f2_name"],
+        "p_f1_gana": np.round(p, 3),
+        "pred": np.where(p >= 0.5, "f1", "f2"),
+    })
+    print(f"entrenado con {len(X_tr):,} peleas | val: {len(X_va):,} | auc del blend en validacion: {auc_va:.4f}")
+    return resultados, shap_vals, X_pr, meta_fe, df_ref
