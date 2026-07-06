@@ -4,9 +4,8 @@ auditoria_utils.py
 Funciones para la auditoria de predicciones del modelo final:
   - pipeline: carga del artefacto, particion temporal, reentreno, seleccion y shap
   - render: tarjeta tipo stand stats por pelea (hexagono con los features que mas
-    pesaron en la decision, un poligono por peleador, sin letras de grado)
-  - fotos: descarga de headshots desde ufc.com (via selenium para pasar cloudflare)
-    con backup en wikipedia y override manual
+    pesaron en la decision, un poligono por peleador, tema oscuro con glow)
+  - fotos: carga manual de headshots desde photo_dir, contact sheet de revision
 
 Va en la raiz del proyecto, al lado de models.py, utils.py y apuestas.py.
 """
@@ -28,10 +27,18 @@ import utils
 import models
 from models import XGBoostModel
 
-COL_INK = "#100f0f"
-COL_GRID = "#d0cdcd"
-F1_EDGE = "#bd1a1a"; F1_LO = "#701818"; F1_HI = "#e8484a"
-F2_EDGE = "#100f0f"; F2_LO = "#1c1b1b"; F2_HI = "#9a9494"
+COL_BG = "#0a0909"
+COL_PANEL = "#151313"
+COL_EDGE = "#2e2b2b"
+COL_GRID = "#332f2f"
+COL_TICK = "#4a4444"
+COL_TEXT = "#e8e4e4"
+COL_MUTED = "#9a9494"
+F1_EDGE = "#e8484a"; F1_LO = "#701818"; F1_HI = "#e8484a"
+F2_EDGE = "#efecec"; F2_LO = "#3a3636"; F2_HI = "#efecec"
+COL_RED = "#bd1a1a"
+COL_OK = "#3fd97f"
+COL_BAD = "#ff4d4d"
 
 
 def strip_accents(s):
@@ -55,15 +62,35 @@ def _field(a, name):
     return getattr(a, name, None)
 
 
-def _resolve_xgb(m):
+def _resolve_xgb(m, _depth=0, _seen=None):
+    # busca recursivamente el xgbclassifier adentro de wrappers, calibradores, listas y dicts
+    if _seen is None:
+        _seen = set()
+    if m is None or id(m) in _seen or _depth > 6:
+        return None
+    _seen.add(id(m))
+
     if isinstance(m, xgboost.XGBClassifier):
         return m
-    if hasattr(m, "get_booster"):
+    if not isinstance(m, (list, tuple, dict)) and hasattr(m, "get_booster"):
         return m
-    for v in vars(m).values():
-        if isinstance(v, xgboost.XGBClassifier) or hasattr(v, "get_booster"):
-            return v
-    raise ValueError("no encontre el XGBClassifier interno; revisa los atributos del modelo")
+
+    if isinstance(m, dict):
+        hijos = list(m.values())
+    elif isinstance(m, (list, tuple)):
+        hijos = list(m)
+    elif hasattr(m, "__dict__"):
+        hijos = list(vars(m).values())
+    else:
+        return None
+
+    for v in hijos:
+        if isinstance(v, (str, bytes, int, float, bool, np.ndarray, pd.DataFrame, pd.Series)):
+            continue
+        r = _resolve_xgb(v, _depth + 1, _seen)
+        if r is not None:
+            return r
+    return None
 
 
 def cargar_df_y_config(ruta_dataset, ruta_artifact):
@@ -79,6 +106,9 @@ def cargar_df_y_config(ruta_dataset, ruta_artifact):
         estructura = list(artifact.keys()) if isinstance(artifact, dict) else dir(artifact)
         raise ValueError(f"no encontre 'model' en el artifact ({type(artifact)}): {estructura}")
     old_inner = _resolve_xgb(old_model)
+    if old_inner is None:
+        attrs = list(vars(old_model).keys()) if hasattr(old_model, "__dict__") else dir(old_model)
+        raise ValueError(f"no encontre el xgbclassifier interno en {type(old_model)}; atributos: {attrs}")
 
     feats = _field(artifact, "features")
     if feats is None:
@@ -119,7 +149,7 @@ def preparar_y_entrenar(df, feats, best_config, target, test_n, seed):
 
 def seleccionar_y_predecir(X_te, meta_te, model, inner, feats, target,
                            n_fights, min_fights, seed):
-    mat = (meta_te["f1_total_fights_before"].fillna(0) >= min_fights) & (meta_te["f2_total_fights_before"].fillna(0) >= min_fights)    
+    mat = (meta_te["f1_total_fights_before"].fillna(0) >= min_fights) & (meta_te["f2_total_fights_before"].fillna(0) >= min_fights)
     elegibles = np.where(mat.to_numpy())[0]
 
     rng = np.random.default_rng(seed)
@@ -188,7 +218,7 @@ def revisar_fotos(nombres, photo_dir, cols=6, out_path=None, show=True):
 
 # carga y recorte de fotos para el render
 
-def load_fighter_image(name, photo_dir):
+def load_fighter_image(name, photo_dir, bg="#ffffff"):
     if not photo_dir or not os.path.isdir(photo_dir):
         return None
     slug = slugify(name)
@@ -214,10 +244,11 @@ def load_fighter_image(name, photo_dir):
     if img.ndim == 2:
         img = np.stack([img] * 3, axis=-1)
     if img.shape[-1] == 4:
-        # las headshots de ufc vienen con fondo transparente: lo aplasto sobre blanco
+        # las headshots de ufc vienen con fondo transparente: lo aplasto sobre el color de fondo
+        base = np.array(to_rgb(bg)) * 255.0
         rgb = img[..., :3].astype(float)
         a = img[..., 3:4].astype(float) / 255.0
-        img = (rgb * a + 255.0 * (1.0 - a)).astype(np.uint8)
+        img = (rgb * a + base[None, None, :] * (1.0 - a)).astype(np.uint8)
     return img
 
 
@@ -281,14 +312,67 @@ def percentile_score(value, ref, orientation):
 
 
 def axis_points(scores, R):
-    angs = [np.deg2rad(90 - k * 60) for k in range(6)]
+    n = len(scores)
+    angs = [np.deg2rad(90 - k * 360.0 / n) for k in range(n)]
     pts = np.array([(R * s * np.cos(a), R * s * np.sin(a)) for s, a in zip(scores, angs)])
     return pts, angs
 
 
 # dibujo
 
+def _radial_img(c_in, c_out, n=256, power=1.0):
+    y, x = np.mgrid[0:n, 0:n]
+    cx = (n - 1) / 2
+    r = np.sqrt((x - cx) ** 2 + (y - cx) ** 2) / (n / 2)
+    r = np.clip(r, 0, 1) ** power
+    ci, co = np.array(to_rgb(c_in)), np.array(to_rgb(c_out))
+    return ci[None, None, :] * (1 - r[..., None]) + co[None, None, :] * r[..., None]
+
+
+def draw_bg(fig):
+    # fondo de toda la figura: gradiente radial oscuro con vetas rojas en las esquinas
+    ax = fig.add_axes([0, 0, 1, 1], zorder=-10)
+    ax.axis("off")
+    ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+    ax.imshow(_radial_img("#1c1717", COL_BG, power=0.8), extent=(0, 1, 0, 1), origin="lower", aspect="auto", zorder=-10)
+    for k in range(6):
+        d = k * 0.016
+        al = max(0.05, 0.42 - k * 0.07)
+        ax.plot([0.006 + d, 0.052 + d], [0.995, 0.905], color=COL_RED, linewidth=2.4, alpha=al, zorder=-9)
+        ax.plot([0.994 - d, 0.948 - d], [0.005, 0.095], color=COL_RED, linewidth=2.4, alpha=al, zorder=-9)
+
+
+def draw_backdrop(ax, R):
+    # halo rojo detras del radar y anillo exterior con ticks
+    glow = _radial_img("#471414", COL_BG, power=0.65)
+    ext = R * 1.55
+    im = ax.imshow(glow, extent=(-ext, ext, -ext, ext), origin="lower", zorder=0, alpha=0.9)
+    clip = Circle((0, 0), ext, transform=ax.transData)
+    ax.add_patch(clip); clip.set_visible(False)
+    im.set_clip_path(clip)
+    ax.add_patch(Circle((0, 0), R * 1.42, fill=False, edgecolor=COL_TICK, linewidth=2.0, zorder=1))
+    ax.add_patch(Circle((0, 0), R * 1.30, fill=False, edgecolor=COL_EDGE, linewidth=1.0, zorder=1))
+    for t in range(24):
+        a = np.deg2rad(t * 15)
+        col = COL_RED if t % 6 == 0 else COL_TICK
+        lw = 1.8 if t % 6 == 0 else 1.0
+        ax.plot([R * 1.30 * np.cos(a), R * 1.42 * np.cos(a)],
+                [R * 1.30 * np.sin(a), R * 1.42 * np.sin(a)], color=col, linewidth=lw, zorder=1)
+
+
+def draw_grid(ax, R, n_axes=6):
+    base = [np.deg2rad(90 - k * 360.0 / n_axes) for k in range(n_axes)]
+    for lv in [0.2, 0.4, 0.6, 0.8]:
+        ring = [(R * lv * np.cos(a), R * lv * np.sin(a)) for a in base]
+        ax.add_patch(Polygon(ring, closed=True, fill=False, edgecolor=COL_GRID, linewidth=1.0, zorder=2))
+    ring = [(R * np.cos(a), R * np.sin(a)) for a in base]
+    ax.add_patch(Polygon(ring, closed=True, fill=False, edgecolor=COL_TICK, linewidth=1.4, zorder=2))
+    for a in base:
+        ax.plot([0, R * np.cos(a)], [0, R * np.sin(a)], color=COL_GRID, linewidth=1.0, zorder=2)
+
+
 def gradient_polygon(ax, pts, c_lo, c_hi, alpha, edge):
+    # relleno con gradiente vertical clipeado al poligono y borde con glow
     xs, ys = pts[:, 0], pts[:, 1]
     x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
     if x1 - x0 < 1e-6:
@@ -304,38 +388,18 @@ def gradient_polygon(ax, pts, c_lo, c_hi, alpha, edge):
     clip = Polygon(pts, closed=True, transform=ax.transData)
     ax.add_patch(clip); clip.set_visible(False)
     im.set_clip_path(clip)
-    ax.add_patch(Polygon(pts, closed=True, fill=False, edgecolor=edge,
-                         linewidth=5.0, alpha=0.18, zorder=5))
-    ax.add_patch(Polygon(pts, closed=True, fill=False, edgecolor=edge,
-                         linewidth=2.2, alpha=0.95, zorder=6))
-
-
-def draw_backdrop(ax, R):
-    for rr, al in [(1.34, 0.05), (1.18, 0.06), (1.00, 0.07)]:
-        ax.add_patch(Circle((0, 0), R * rr, facecolor="#bd1a1a", edgecolor="none", alpha=al, zorder=0))
-    ax.add_patch(Circle((0, 0), R * 1.42, fill=True, facecolor="white", edgecolor=COL_INK, linewidth=2.6, zorder=0))
-    ax.add_patch(Circle((0, 0), R * 1.30, fill=False, edgecolor=COL_INK, linewidth=1.2, alpha=0.6, zorder=1))
-    for t in range(24):
-        a = np.deg2rad(t * 15)
-        r0, r1 = R * 1.30, R * 1.42
-        ax.plot([r0 * np.cos(a), r1 * np.cos(a)], [r0 * np.sin(a), r1 * np.sin(a)],
-                color=COL_INK, linewidth=1.0, zorder=1)
-
-
-def draw_grid(ax, R):
-    base = [np.deg2rad(90 - k * 60) for k in range(6)]
-    for lv in [0.2, 0.4, 0.6, 0.8, 1.0]:
-        ring = [(R * lv * np.cos(a), R * lv * np.sin(a)) for a in base]
-        ax.add_patch(Polygon(ring, closed=True, fill=False, edgecolor=COL_GRID, linewidth=1.0, zorder=2))
-    for a in base:
-        ax.plot([0, R * np.cos(a)], [0, R * np.sin(a)], color=COL_GRID, linewidth=1.0, zorder=2)
+    for lw, al in [(12.0, 0.05), (7.5, 0.10), (4.2, 0.22)]:
+        ax.add_patch(Polygon(pts, closed=True, fill=False, edgecolor=edge, linewidth=lw, alpha=al, zorder=5))
+    ax.add_patch(Polygon(pts, closed=True, fill=False, edgecolor=edge, linewidth=1.8, alpha=1.0, zorder=6))
+    for x, y in pts:
+        ax.add_patch(Circle((x, y), 0.030, facecolor=edge, edgecolor="none", alpha=0.95, zorder=6))
 
 
 def draw_photo(ax, img, name, c_lo, c_hi):
     ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis("off")
-    bx, by, bw, bh = 0.07, 0.20, 0.86, 0.74
+    bx, by, bw, bh = 0.07, 0.20, 0.86, 0.72
     ax.add_patch(FancyBboxPatch((bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=0.05",
-                                facecolor="white", edgecolor="none", zorder=0))
+                                facecolor=COL_PANEL, edgecolor="none", zorder=0))
     if img is not None:
         img = crop_portrait(img, target_ratio=0.66)
         im = ax.imshow(img, extent=(bx, bx + bw, by, by + bh), aspect="auto", zorder=1)
@@ -343,14 +407,16 @@ def draw_photo(ax, img, name, c_lo, c_hi):
         ax.add_patch(clip); clip.set_visible(False)
         im.set_clip_path(clip)
     else:
-        ax.add_patch(Circle((0.5, 0.72), 0.14, facecolor=c_hi, alpha=0.25, zorder=1))
-        ax.add_patch(Polygon([(0.30, 0.21), (0.70, 0.21), (0.62, 0.56), (0.38, 0.56)], closed=True, facecolor=c_hi, alpha=0.25, zorder=1))
-        ax.text(0.5, 0.50, "sin foto", ha="center", va="center", fontsize=9, color=c_lo, zorder=2)
-    ax.add_patch(FancyBboxPatch((bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=0.05",
-                                facecolor="none", edgecolor=c_hi, linewidth=3.2, zorder=3))
-    ax.add_patch(FancyBboxPatch((0.10, 0.05), 0.80, 0.11, boxstyle="round,pad=0,rounding_size=0.04",
+        ax.add_patch(Circle((0.5, 0.72), 0.14, facecolor=c_hi, alpha=0.18, zorder=1))
+        ax.add_patch(Polygon([(0.30, 0.21), (0.70, 0.21), (0.62, 0.56), (0.38, 0.56)], closed=True, facecolor=c_hi, alpha=0.18, zorder=1))
+        ax.text(0.5, 0.50, "sin foto", ha="center", va="center", fontsize=9, color=c_hi, zorder=2)
+    for lw, al in [(7.0, 0.15), (2.6, 1.0)]:
+        ax.add_patch(FancyBboxPatch((bx, by), bw, bh, boxstyle="round,pad=0,rounding_size=0.05",
+                                    facecolor="none", edgecolor=c_hi, linewidth=lw, alpha=al, zorder=3))
+    ax.add_patch(FancyBboxPatch((0.10, 0.045), 0.80, 0.105, boxstyle="round,pad=0,rounding_size=0.04",
                                 facecolor=c_lo, edgecolor="none", zorder=4))
-    ax.text(0.5, 0.105, name.upper(), ha="center", va="center", fontsize=11, fontweight="bold", color="white", zorder=5)
+    ax.plot([0.10, 0.90], [0.150, 0.150], color=c_hi, linewidth=1.6, alpha=0.9, zorder=5)
+    ax.text(0.5, 0.097, name.upper(), ha="center", va="center", fontsize=11, fontweight="bold", color="white", zorder=5)
 
 
 def render_fight_card(meta_row, df_ref, feats, sv, row, target,
@@ -360,11 +426,12 @@ def render_fight_card(meta_row, df_ref, feats, sv, row, target,
     pred_f1 = row["pred"] == "f1"
     winner = f1 if pred_f1 else f2
     p_win = p1 if pred_f1 else 1 - p1
-    badge_col = "#bd1a1a" if pred_f1 else "#3a3636"
-    name_col = "#e8484a" if pred_f1 else "#e6e6e6"
+    badge_col = COL_RED if pred_f1 else "#4a4444"
+    name_col = F1_HI if pred_f1 else F2_HI
     ok = bool(row["acierto"])
     estado = "ACIERTO" if ok else "FALLO"
-    estado_col = "#3fb56b" if ok else "#bd1a1a"
+    estado_col = COL_OK if ok else COL_BAD
+    fecha = str(row["fecha"]) if "fecha" in row else str(pd.Timestamp(meta_row["event_date"]).date())
 
     orden = np.argsort(np.abs(sv))[::-1][:top_k]
     labels, s1, s2 = [], [], []
@@ -385,49 +452,62 @@ def render_fight_card(meta_row, df_ref, feats, sv, row, target,
 
     R = 1.0
     fig = plt.figure(figsize=(12.5, 7.4), dpi=140)
-    fig.patch.set_facecolor("#7d7676")
-    gs = fig.add_gridspec(1, 3, width_ratios=[1.0, 1.75, 1.0], left=0.02, right=0.98, top=0.82, bottom=0.03, wspace=0.04)
+    fig.patch.set_facecolor(COL_BG)
+    draw_bg(fig)
+    gs = fig.add_gridspec(1, 3, width_ratios=[1.0, 1.75, 1.0], left=0.02, right=0.98, top=0.80, bottom=0.03, wspace=0.04)
     ax_l = fig.add_subplot(gs[0, 0]); ax_c = fig.add_subplot(gs[0, 1]); ax_r = fig.add_subplot(gs[0, 2])
+    for a in (ax_l, ax_c, ax_r):
+        a.set_facecolor("none")
 
-    draw_photo(ax_l, load_fighter_image(f1, photo_dir), f1, F1_LO, F1_HI)
-    draw_photo(ax_r, load_fighter_image(f2, photo_dir), f2, F2_LO, "#100f0f")
-    ax_c.set_xlim(-1.85, 1.85); ax_c.set_ylim(-1.65, 1.65); ax_c.set_aspect("equal"); ax_c.axis("off")
-    draw_backdrop(ax_c, R); draw_grid(ax_c, R)
+    draw_photo(ax_l, load_fighter_image(f1, photo_dir, bg=COL_PANEL), f1, F1_LO, F1_HI)
+    draw_photo(ax_r, load_fighter_image(f2, photo_dir, bg=COL_PANEL), f2, F2_LO, F2_HI)
+    ax_c.set_xlim(-1.85, 1.85); ax_c.set_ylim(-1.70, 1.70); ax_c.set_aspect("equal"); ax_c.axis("off")
+    draw_backdrop(ax_c, R); draw_grid(ax_c, R, n_axes=len(labels))
 
     pts1, angs = axis_points(s1, R)
     pts2, _ = axis_points(s2, R)
-    gradient_polygon(ax_c, pts2, F2_LO, F2_HI, 0.55, F2_EDGE)
+    gradient_polygon(ax_c, pts2, F2_LO, F2_HI, 0.50, F2_EDGE)
     gradient_polygon(ax_c, pts1, F1_LO, F1_HI, 0.55, F1_EDGE)
 
     for k, a in enumerate(angs):
-        lx, ly = 1.47 * np.cos(a), 1.47 * np.sin(a)
+        lx, ly = 1.52 * np.cos(a), 1.52 * np.sin(a)
         ha = "center"
         if np.cos(a) > 0.3:
             ha = "left"
         elif np.cos(a) < -0.3:
             ha = "right"
-        ax_c.text(lx, ly, labels[k], fontsize=9, ha=ha, va="center", fontweight="bold", color=COL_INK, zorder=7)
+        ax_c.text(lx, ly, labels[k], fontsize=9, ha=ha, va="center", fontweight="bold", color=COL_TEXT, zorder=7)
 
-    head = fig.add_axes([0.0, 0.84, 1.0, 0.15])
+    head = fig.add_axes([0.0, 0.82, 1.0, 0.16])
     head.axis("off"); head.set_xlim(0, 1); head.set_ylim(0, 1)
-    head.add_patch(FancyBboxPatch((0.14, 0.16), 0.72, 0.66, boxstyle="round,pad=0,rounding_size=0.10", facecolor=COL_INK, edgecolor="none"))
-    head.add_patch(FancyBboxPatch((0.155, 0.24), 0.10, 0.50, boxstyle="round,pad=0,rounding_size=0.06", facecolor=badge_col, edgecolor="none"))
-    head.text(0.205, 0.49, f"{p_win:.0%}", ha="center", va="center", fontsize=15, fontweight="bold", color="white")
-    head.text(0.30, 0.62, "GANADOR PREDICHO", ha="left", va="center", fontsize=9, color="#9a9494", fontweight="bold")
-    head.text(0.30, 0.40, winner.upper(), ha="left", va="center", fontsize=17, fontweight="bold", color=name_col)
-    head.text(0.83, 0.62, estado, ha="right", va="center", fontsize=12, fontweight="bold", color=estado_col)
-    head.text(0.83, 0.40, f"{f1} vs {f2}", ha="right", va="center", fontsize=9.5, color="#d0cdcd")
+    head.add_patch(FancyBboxPatch((0.12, 0.10), 0.76, 0.76, boxstyle="round,pad=0,rounding_size=0.10",
+                                  facecolor=COL_PANEL, edgecolor=COL_EDGE, linewidth=1.4))
+    head.add_patch(FancyBboxPatch((0.12, 0.10), 0.012, 0.76, boxstyle="round,pad=0,rounding_size=0.006",
+                                  facecolor=COL_RED, edgecolor="none"))
+    for lw, al in [(6.0, 0.18), (0.0, 0.0)]:
+        head.add_patch(FancyBboxPatch((0.150, 0.24), 0.095, 0.50, boxstyle="round,pad=0,rounding_size=0.06",
+                                      facecolor="none", edgecolor=badge_col, linewidth=lw, alpha=al))
+    head.add_patch(FancyBboxPatch((0.150, 0.24), 0.095, 0.50, boxstyle="round,pad=0,rounding_size=0.06",
+                                  facecolor=badge_col, edgecolor="none"))
+    head.text(0.1975, 0.50, f"{p_win:.0%}", ha="center", va="center", fontsize=16, fontweight="bold", color="white")
+    head.text(0.265, 0.65, "GANADOR PREDICHO", ha="left", va="center", fontsize=8.5, color=COL_MUTED, fontweight="bold")
+    head.text(0.265, 0.38, winner.upper(), ha="left", va="center", fontsize=18, fontweight="bold", color=name_col)
+    head.add_patch(FancyBboxPatch((0.755, 0.52), 0.105, 0.26, boxstyle="round,pad=0,rounding_size=0.05",
+                                  facecolor="none", edgecolor=estado_col, linewidth=1.6))
+    head.text(0.8075, 0.65, estado, ha="center", va="center", fontsize=10.5, fontweight="bold", color=estado_col)
+    head.text(0.86, 0.34, f"{f1} vs {f2}", ha="right", va="center", fontsize=9.5, color=COL_TEXT)
+    head.text(0.86, 0.18, fecha, ha="right", va="center", fontsize=8.5, color=COL_MUTED)
 
     if out_path:
-        fig.savefig(out_path, facecolor="#7d7676", bbox_inches="tight")
+        fig.savefig(out_path, facecolor=COL_BG, bbox_inches="tight")
     if show:
         plt.show()
     plt.close(fig)
     return out_path
 
 
-def generar_tarjetas(resultados, meta_s, df_sorted, feats, shap_vals, target,out_dir, photo_dir=None, top_k=6, show=True):
-    
+def generar_tarjetas(resultados, meta_s, df_sorted, feats, shap_vals, target,
+                     out_dir, photo_dir=None, top_k=6, show=True):
     os.makedirs(out_dir, exist_ok=True)
     paths = []
     for j in range(len(resultados)):
