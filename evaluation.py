@@ -379,3 +379,14 @@ def date_mask(X_or_df, date_col, min_date=None, max_date=None):
     if max_date is not None:
         m = m & (d <= pd.to_datetime(max_date)).to_numpy()
     return m
+
+
+# si el modelo final es el blend, los hiperparametros del xgboost viven en el componente interno.
+# se busca por introspeccion para no depender del nombre del atributo dentro de BlendModel.
+def buscar_params_xgb(m):
+    if hasattr(m, "params"):
+        return m.params
+    for v in vars(m).values():
+        if hasattr(v, "params"):
+            return v.params
+    return None

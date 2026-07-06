@@ -3,6 +3,11 @@ import numpy as np
 import matplotlib.pyplot as plt
 from xgboost import XGBClassifier
 from sklearn.metrics import accuracy_score, roc_auc_score
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.isotonic import IsotonicRegression
 
 XGB_TUNED = {'max_depth': 4, 'learning_rate': 0.05, 'min_child_weight': 20, 'subsample': 0.5, 'colsample_bytree': 0.7, 'gamma': 1.0, 'reg_alpha': 5.0, 'reg_lambda': 30.0}
 
@@ -178,6 +183,51 @@ class BlendModel:
         proba = self.predict_proba(X)
         pred = (proba >= 0.5).astype(int)
         return {"accuracy": accuracy_score(y, pred), "roc_auc": roc_auc_score(y, proba)}
+
+
+def make_train_predict_fn(architecture, xgb_params, target="fighter_1_won"):
+    # entrena UNA arquitectura por bloque de walk-forward (evaluation.walk_forward_predict) y
+    # calibra su proba con isotonic. misma mecanica para las 4 arquitecturas candidatas de
+    # modelo_final.ipynb (xgboost/logistic/random_forest/blend), con los hiperparametros de
+    # xgboost ya elegidos (xgb_params) -- no se retunea nada aca.
+    def train_predict_fn(train_df, val_df, pred_df, feats_, seed):
+        tr = train_df.reindex(columns=feats_, fill_value=0)
+        va = val_df.reindex(columns=feats_, fill_value=0)
+        pr = pred_df.reindex(columns=feats_, fill_value=0)
+        ytr = train_df[target].values
+        yva = val_df[target].values
+        # imputacion con la mediana de ESTE bloque de train (no la global: seria ver el futuro)
+        med = tr.median()
+
+        xgb = None
+        if architecture in ("xgboost", "blend"):
+            xgb = XGBoostModel(params=xgb_params, seed=seed)
+            xgb.fit(tr, ytr, va, yva)
+
+        if architecture == "xgboost":
+            proba = lambda frame: xgb.predict_proba(frame)
+        elif architecture == "logistic":
+            m = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000, C=1.0))
+            m.fit(tr.fillna(med), ytr)
+            proba = lambda frame: m.predict_proba(frame.fillna(med))[:, 1]
+        elif architecture == "random_forest":
+            m = RandomForestClassifier(n_estimators=300, max_depth=8, min_samples_leaf=5,
+                                       random_state=seed, n_jobs=-1)
+            m.fit(tr.fillna(med), ytr)
+            proba = lambda frame: m.predict_proba(frame.fillna(med))[:, 1]
+        elif architecture == "blend":
+            logit_b = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000, C=1.0))
+            logit_b.fit(tr.fillna(med), ytr)
+            proba = lambda frame: (0.5 * logit_b.predict_proba(frame.fillna(med))[:, 1]
+                                   + 0.5 * xgb.predict_proba(frame))
+        else:
+            raise ValueError(f"arquitectura desconocida: {architecture}")
+
+        iso = IsotonicRegression(out_of_bounds="clip")
+        iso.fit(proba(va), yva)
+        p = iso.transform(proba(pr))
+        return p, roc_auc_score(yva, proba(va))
+    return train_predict_fn
 
 
 def save_artifact(path, model, calibrator, features, split_config, oos_predictions):
