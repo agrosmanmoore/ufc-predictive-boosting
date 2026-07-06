@@ -851,7 +851,7 @@ def plot_slippage_curve(sweep, show=True):
     plt.tight_layout()
     if show:
         plt.show()
-    return fig
+    # return fig
 
 
 def plot_pnl_by_block(tbl, show=True):
