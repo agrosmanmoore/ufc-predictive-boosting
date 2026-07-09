@@ -13,7 +13,11 @@ plt.rcParams["axes.spines.right"] = False
 # 1. Overview general del dataset
 
 def eda_overview(df: pd.DataFrame) -> None:
+    """Resumen rapido del dataset: shape, tipos de columna, nulos y primeras filas.
 
+    Args:
+        df: DataFrame a resumir.
+    """
     print(f"Shape: {df.shape[0]:,} filas x {df.shape[1]} columnas")
     print(f"\nTipos de columnas:")
     print(df.dtypes.value_counts().to_string())
@@ -36,7 +40,11 @@ def eda_overview(df: pd.DataFrame) -> None:
 # 2. Target
 
 def eda_target(df: pd.DataFrame) -> None:
+    """Grafica el balance de clases del target y la evolucion del win rate de f1 por año.
 
+    Args:
+        df: DataFrame con la columna "fighter_1_won" (y "event_date" para el segundo panel).
+    """
     if "fighter_1_won" not in df.columns:
         print("Columna 'fighter_1_won' no encontrada.")
         return
@@ -76,7 +84,12 @@ def eda_target(df: pd.DataFrame) -> None:
 # 3. Valores faltantes
 
 def eda_missing(df: pd.DataFrame, threshold: float = 0.01) -> None:
+    """Grafico de barras del % de valores faltantes por columna, para las que superan `threshold`.
 
+    Args:
+        df: DataFrame a inspeccionar.
+        threshold: fraccion minima de faltantes para que una columna se muestre.
+    """
     nulls = df.isnull().mean().sort_values(ascending=False)
     nulls = nulls[nulls > threshold]
 
@@ -99,7 +112,11 @@ def eda_missing(df: pd.DataFrame, threshold: float = 0.01) -> None:
 # 4. Variables fisicas (dataset raw)
 
 def eda_physical(df: pd.DataFrame) -> None:
+    """Distribuciones fisicas (altura/alcance/peso) de f1 vs f2, su diferencia vs el target, y stance.
 
+    Args:
+        df: DataFrame crudo con columnas f1_/f2_height_cm, reach_cm, weight_lbs y stance.
+    """
     physical_cols = ["height_cm", "reach_cm", "weight_lbs"]
     available = [c for c in physical_cols if f"f1_{c}" in df.columns]
 
@@ -151,7 +168,13 @@ def eda_physical(df: pd.DataFrame) -> None:
 # 5. Analisis por categoria (weight class, etc.)
 
 def eda_by_category(df: pd.DataFrame, col: str = "weight_class", target: str = "fighter_1_won") -> None:
- 
+    """Cantidad de peleas y win rate del fighter_1 desglosados por una columna categorica.
+
+    Args:
+        df: DataFrame con `col` y `target`.
+        col: columna categorica a desglosar (ej. "weight_class").
+        target: columna target usada para el win rate.
+    """
     if col not in df.columns:
         print(f"Columna '{col}' no encontrada.")
         return

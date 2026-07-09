@@ -31,19 +31,47 @@ GRAY = "#888780"
 # ---------------------------------------------------------------------------
 
 def proba_f1(model, X):
-    # P(gana f1) en 1-D, sea cual sea la forma que devuelva predict_proba
+    """P(gana f1) en 1-D, sea cual sea la forma que devuelva predict_proba.
+
+    Args:
+        model: cualquier modelo con `predict_proba`.
+        X: features.
+
+    Returns:
+        Array 1-D con P(gana f1).
+    """
     p = np.asarray(model.predict_proba(X))
     return p[:, 1] if p.ndim == 2 else p
 
 
 def score(model, X, y):
-    # accuracy + roc auc, igual para cualquier modelo con predict_proba
+    """Accuracy y ROC AUC, con la misma interfaz para cualquier modelo con predict_proba.
+
+    Args:
+        model: modelo entrenado.
+        X: features.
+        y: target real.
+
+    Returns:
+        Dict con "accuracy" y "roc_auc".
+    """
     proba = proba_f1(model, X)
     pred = (proba >= 0.5).astype(int)
     return {"accuracy": accuracy_score(y, pred), "roc_auc": roc_auc_score(y, proba)}
 
 
 def confusion_matrix_report(y_true, y_pred, labels=("f2 gana", "f1 gana"), show=True):
+    """Matriz de confusion, opcionalmente graficada.
+
+    Args:
+        y_true: target real.
+        y_pred: predicciones binarias (0/1).
+        labels: etiquetas de las clases (f2 gana, f1 gana) para el grafico.
+        show: si True, grafica la matriz con `ConfusionMatrixDisplay`.
+
+    Returns:
+        La matriz de confusion (array 2x2) de `sklearn.metrics.confusion_matrix`.
+    """
     cm = confusion_matrix(y_true, y_pred)
     if show:
         disp = ConfusionMatrixDisplay(cm, display_labels=labels)
@@ -54,8 +82,22 @@ def confusion_matrix_report(y_true, y_pred, labels=("f2 gana", "f1 gana"), show=
 
 
 def permutation_importance_auc(model, X, y, n_reps=3, seed=0):
-    # cuanto cae el AUC al permutar cada feature de a una. no se deja enganar por la
-    # cardinalidad como el gain de los arboles, y funciona igual para cualquier modelo.
+    """Permutation importance por caida de AUC: cuanto cae el AUC al permutar cada feature de a una.
+
+    No se deja enganar por la cardinalidad como el gain de los arboles, y funciona
+    igual para cualquier modelo con `predict_proba`.
+
+    Args:
+        model: modelo entrenado.
+        X: features.
+        y: target real.
+        n_reps: cantidad de permutaciones por feature (promedia la caida de AUC).
+        seed: semilla del generador aleatorio.
+
+    Returns:
+        (imp, base_auc): Series con la caida media de AUC por feature (ordenada
+        descendente) y el AUC base (sin permutar).
+    """
     rng = np.random.default_rng(seed)
     base_auc = roc_auc_score(y, proba_f1(model, X))
     drops = {c: 0.0 for c in X.columns}
@@ -69,10 +111,22 @@ def permutation_importance_auc(model, X, y, n_reps=3, seed=0):
 
 
 def compare_models(candidatos, X=None, y=None, n_bins=10):
-    # candidatos: lista de {"nombre":..., "modelo": modelo_ya_entrenado, "X": ..., "y": ...}.
-    # X/y por candidato son opcionales: si no se pasan, se usa el X/y comun del llamado
-    # (sirve para mezclar modelos que necesitan distinta version de los datos, ej. arboles
-    # con NaN crudos vs logistic/random forest sobre una version imputada).
+    """Tabla comparativa de accuracy/AUC/calibracion para una lista de modelos ya entrenados.
+
+    Args:
+        candidatos: lista de dicts `{"nombre":..., "modelo": modelo_ya_entrenado,
+            "X": ..., "y": ...}`. `X`/`y` por candidato son opcionales: si no se pasan,
+            se usa el `X`/`y` comun del llamado (sirve para mezclar modelos que
+            necesitan distinta version de los datos, ej. arboles con NaN crudos vs
+            logistic/random forest sobre una version imputada).
+        X: features comunes, usadas por los candidatos que no traen las suyas propias.
+        y: target comun, usado por los candidatos que no traen el suyo propio.
+        n_bins: cantidad de bins para las metricas de calibracion.
+
+    Returns:
+        DataFrame con una fila por candidato (modelo, accuracy, roc_auc, brier,
+        log_loss, ece, mce).
+    """
     rows = []
     for c in candidatos:
         Xc = c.get("X", X)
@@ -95,9 +149,19 @@ def compare_models(candidatos, X=None, y=None, n_bins=10):
 # ---------------------------------------------------------------------------
 
 def reliability_table(y_true, y_proba, n_bins=10, strategy="uniform"):
-    # arma la tabla del reliability diagram: por cada bin, la confianza media
-    # (proba predicha promedio) contra la accuracy real (fraccion que gano de verdad).
-    # strategy="uniform" -> bins de ancho fijo; "quantile" -> bins con igual cantidad
+    """Tabla del reliability diagram: por bin, confianza media predicha vs accuracy real.
+
+    Args:
+        y_true: target real (0/1).
+        y_proba: probabilidad predicha.
+        n_bins: cantidad de bins.
+        strategy: "uniform" (bins de ancho fijo) o "quantile" (bins con igual cantidad
+            de observaciones cada uno).
+
+    Returns:
+        DataFrame con una fila por bin no vacio (bin_lo, bin_hi, n, weight,
+        confidence, accuracy).
+    """
     y_true = np.asarray(y_true).astype(float)
     y_proba = np.asarray(y_proba).astype(float)
 
@@ -128,7 +192,18 @@ def reliability_table(y_true, y_proba, n_bins=10, strategy="uniform"):
 
 
 def calibration_metrics(y_true, y_proba, n_bins=10, strategy="uniform"):
-    # devuelve las metricas escalares de calibracion en un solo dict
+    """Metricas escalares de calibracion: Brier, log loss, ECE y MCE.
+
+    Args:
+        y_true: target real (0/1).
+        y_proba: probabilidad predicha.
+        n_bins: cantidad de bins para ECE/MCE.
+        strategy: ver `reliability_table`.
+
+    Returns:
+        Dict con "brier", "log_loss", "ece" (distancia promedio a la diagonal,
+        ponderada por peleas por bin) y "mce" (el peor bin).
+    """
     y_true = np.asarray(y_true).astype(float)
     y_proba = np.asarray(y_proba).astype(float)
 
@@ -146,8 +221,20 @@ def calibration_metrics(y_true, y_proba, n_bins=10, strategy="uniform"):
 
 
 def eda_calibration(y_true, y_proba, n_bins=10, strategy="uniform", title="Calibracion"):
-    # diagnostico principal: reliability diagram + histograma de probas + metricas.
-    # uso tipico: eda_calibration(y_val, final.predict_proba(X_val))
+    """Diagnostico de calibracion completo: reliability diagram + histograma de probas + metricas.
+
+    Uso tipico: `eda_calibration(y_val, final.predict_proba(X_val))`.
+
+    Args:
+        y_true: target real (0/1).
+        y_proba: probabilidad predicha.
+        n_bins: cantidad de bins.
+        strategy: ver `reliability_table`.
+        title: titulo de la figura.
+
+    Returns:
+        Dict de `calibration_metrics` (tambien impreso por consola).
+    """
     tbl = reliability_table(y_true, y_proba, n_bins=n_bins, strategy=strategy)
     m = calibration_metrics(y_true, y_proba, n_bins=n_bins, strategy=strategy)
 
@@ -188,7 +275,15 @@ def eda_calibration(y_true, y_proba, n_bins=10, strategy="uniform", title="Calib
 
 
 def _platt_fit(p_cal, y_cal):
-    # Platt: regresion logistica sobre el logit de la proba cruda
+    """Ajusta un calibrador Platt (regresion logistica sobre el logit de la proba cruda).
+
+    Args:
+        p_cal: probabilidad cruda del modelo, sobre el set de calibracion.
+        y_cal: target real del set de calibracion.
+
+    Returns:
+        `LogisticRegression` ya ajustada sobre el logit de `p_cal`.
+    """
     z = np.log(np.clip(p_cal, 1e-6, 1 - 1e-6) / (1 - np.clip(p_cal, 1e-6, 1 - 1e-6)))
     lr = LogisticRegression()
     lr.fit(z.reshape(-1, 1), np.asarray(y_cal).astype(int))
@@ -196,14 +291,38 @@ def _platt_fit(p_cal, y_cal):
 
 
 def _platt_apply(lr, p):
+    """Aplica un calibrador Platt ya ajustado a una proba cruda nueva.
+
+    Args:
+        lr: `LogisticRegression` devuelta por `_platt_fit`.
+        p: probabilidad cruda a calibrar.
+
+    Returns:
+        Array 1-D con la probabilidad calibrada.
+    """
     z = np.log(np.clip(p, 1e-6, 1 - 1e-6) / (1 - np.clip(p, 1e-6, 1 - 1e-6)))
     return lr.predict_proba(z.reshape(-1, 1))[:, 1]
 
 
 def compare_calibration(y_cal, p_cal, y_test, p_test, n_bins=10, strategy="uniform"):
-    # ajusta Platt e isotonic sobre el set de calibracion (val) y los evalua en test.
-    # respeta el split: se aprende el calibrador en datos distintos a los del reporte final.
-    # uso: compare_calibration(y_val, final.predict_proba(X_val), y_test, final.predict_proba(X_test))
+    """Compara proba cruda vs Platt vs Isotonic, calibrados en un set y evaluados en otro.
+
+    Ajusta Platt e isotonic sobre el set de calibracion (val) y los evalua en test,
+    respetando el split (el calibrador se aprende en datos distintos a los del reporte
+    final). Uso: `compare_calibration(y_val, final.predict_proba(X_val), y_test, final.predict_proba(X_test))`.
+
+    Args:
+        y_cal: target real del set de calibracion.
+        p_cal: probabilidad cruda del modelo sobre el set de calibracion.
+        y_test: target real del set de evaluacion.
+        p_test: probabilidad cruda del modelo sobre el set de evaluacion.
+        n_bins: cantidad de bins para las metricas de calibracion.
+        strategy: ver `reliability_table`.
+
+    Returns:
+        DataFrame con una fila por metodo ("sin calibrar", "platt", "isotonic") y sus
+        metricas de calibracion en test (tambien grafica las 3 curvas de reliability).
+    """
     y_cal = np.asarray(y_cal).astype(int)
     p_cal = np.asarray(p_cal).astype(float)
     y_test = np.asarray(y_test).astype(int)
@@ -256,10 +375,33 @@ def compare_calibration(y_cal, p_cal, y_test, p_test, n_bins=10, strategy="unifo
 # ---------------------------------------------------------------------------
 
 def _global_row(bvm):
+    """Fila "global" de un DataFrame de `baseline_vs_model` (betting/), o None si no hay tabla.
+
+    Args:
+        bvm: DataFrame devuelto por `betting.baseline_vs_model`, o None.
+
+    Returns:
+        La fila (Series) con grupo == "global", o None.
+    """
     return bvm[bvm["grupo"] == "global"].iloc[0] if bvm is not None else None
 
 
 def print_final_conclusions(sc_test, cm_test, sc_ablation, betting_results, betting_test_results):
+    """Imprime el resumen final del proyecto: capacidad predictiva + veredicto de apuestas sobre el test.
+
+    Junta las metricas de este modulo (accuracy/AUC/calibracion/ablation de odds) con
+    los resultados de apuestas de desarrollo (`betting_results.pkl`) y de test
+    (`betting_test_results`, calculado en `final_evaluation.ipynb`), y cierra con una
+    sintesis de si hay edge informacional y si es rentable.
+
+    Args:
+        sc_test: dict de `score()` del modelo de produccion sobre el test reservado.
+        cm_test: dict de `calibration_metrics()` sobre el test reservado.
+        sc_ablation: dict de `score()` del modelo experimental con odds, mismo test.
+        betting_results: dict cargado de `betting_results.pkl` (resultados de desarrollo).
+        betting_test_results: dict con el veredicto de apuestas sobre el test (n_apuestas,
+            n_peleas_test, clv_prob_lift_global, pnl, baseline_vs_model).
+    """
     bt_dev, bt_test = betting_results, betting_test_results
     dev_g, test_g = _global_row(bt_dev.get("baseline_vs_model")), _global_row(bt_test.get("baseline_vs_model"))
     cl, pt = bt_test["clv_prob_lift_global"], bt_test["pnl"]
@@ -322,20 +464,28 @@ def print_final_conclusions(sc_test, cm_test, sc_ablation, betting_results, bett
 
 def walk_forward_predict(df, train_predict_fn, feats, date_col="event_date",
                          n_blocks=5, seed=67, verbose=True):
-    # backtest de ventana expansiva. parte el dataset ordenado por fecha en n_blocks.
-    # para el bloque de prediccion k (1-indexado interno):
-    #   val   = bloque k-1   (early stopping + calibracion)
-    #   train = bloques 0..k-2
-    #   pred  = bloque k     (out-of-sample puro, nunca visto)
-    # para el primer bloque predecible (sin train propio) usa el bloque previo como
-    # train y val a la vez (degenerado, se avisa). concatena todas las predicciones OOS:
-    # cada pelea aparece una sola vez.
-    #
-    # train_predict_fn(train_df, val_df, pred_df, feats, seed) -> (p_pred, val_auc)
-    #   la define el notebook para replicar exactamente el setup de entrenamiento elegido.
-    #
-    # devuelve un DataFrame OOS (subset de df, mismo orden cronologico de prediccion)
-    # con una columna extra "p_oos" (prob calibrada de que gana f1) y "wf_block".
+    """Backtest de ventana expansiva: parte el dataset ordenado por fecha en `n_blocks` y predice cada bloque OOS.
+
+    Para el bloque de prediccion k (1-indexado interno): val = bloque k-1 (early
+    stopping + calibracion), train = bloques 0..k-2, pred = bloque k (out-of-sample
+    puro, nunca visto). Para el primer bloque predecible (sin train propio) usa el
+    bloque previo como train y val a la vez (degenerado, se avisa). Concatena todas
+    las predicciones OOS: cada pelea aparece una sola vez.
+
+    Args:
+        df: DataFrame completo, con `date_col` y las columnas que necesite `train_predict_fn`.
+        train_predict_fn: funcion `(train_df, val_df, pred_df, feats, seed) -> (p_pred, val_auc)`,
+            definida por el notebook para replicar exactamente el setup de entrenamiento elegido.
+        feats: lista de columnas de features a pasarle a `train_predict_fn`.
+        date_col: columna de fecha usada para ordenar y cortar en bloques.
+        n_blocks: cantidad de bloques del walk-forward.
+        seed: semilla pasada a `train_predict_fn`.
+        verbose: si True, imprime el detalle de cada bloque.
+
+    Returns:
+        DataFrame OOS (subset de `df`, mismo orden cronologico de prediccion) con una
+        columna extra "p_oos" (prob calibrada de que gana f1) y "wf_block".
+    """
     ds = df.sort_values(date_col).reset_index(drop=True)
     n = len(ds)
     bs = n // n_blocks
@@ -371,7 +521,17 @@ def walk_forward_predict(df, train_predict_fn, feats, date_col="event_date",
 
 
 def date_mask(X_or_df, date_col, min_date=None, max_date=None):
-    # mascara booleana por rango de fechas, para recortar eras viejas del backtest.
+    """Mascara booleana por rango de fechas, para recortar eras viejas del backtest.
+
+    Args:
+        X_or_df: DataFrame (o similar) con `date_col`.
+        date_col: columna de fecha.
+        min_date: fecha minima (inclusive), opcional.
+        max_date: fecha maxima (inclusive), opcional.
+
+    Returns:
+        Array booleano, True donde la fecha cae dentro del rango pedido.
+    """
     d = pd.to_datetime(X_or_df[date_col])
     m = np.ones(len(d), dtype=bool)
     if min_date is not None:
@@ -381,9 +541,19 @@ def date_mask(X_or_df, date_col, min_date=None, max_date=None):
     return m
 
 
-# si el modelo final es el blend, los hiperparametros del xgboost viven en el componente interno.
-# se busca por introspeccion para no depender del nombre del atributo dentro de BlendModel.
 def buscar_params_xgb(m):
+    """Busca por introspeccion los hiperparametros del componente XGBoost de un modelo.
+
+    Si el modelo final es un `BlendModel`, sus hiperparametros de XGBoost viven en el
+    componente interno; esto evita depender del nombre del atributo dentro de `BlendModel`.
+
+    Args:
+        m: modelo entrenado (`XGBoostModel`, `BlendModel`, o cualquiera con un atributo
+            `params` o un sub-atributo que lo tenga).
+
+    Returns:
+        El dict `params` encontrado, o None si ninguno de sus atributos lo tiene.
+    """
     if hasattr(m, "params"):
         return m.params
     for v in vars(m).values():

@@ -43,11 +43,28 @@ COL_BAD = "#ff4d4d"
 
 
 def strip_accents(s):
+    """Quita acentos y diacriticos de un string.
+
+    Args:
+        s: valor a normalizar (se castea a str).
+
+    Returns:
+        El string sin diacriticos.
+    """
     nf = unicodedata.normalize("NFKD", str(s))
     return "".join(c for c in nf if not unicodedata.combining(c))
 
 
 def slugify(name):
+    """Convierte un nombre en un slug apto para nombre de archivo (usado para matchear fotos).
+
+    Args:
+        name: nombre a convertir.
+
+    Returns:
+        Slug en minusculas, sin acentos, con todo lo no alfanumerico colapsado a "_" y
+        sin "_" en los bordes.
+    """
     s = strip_accents(name).lower()
     out = "".join(c if c.isalnum() else "_" for c in s)
     while "__" in out:
@@ -58,12 +75,32 @@ def slugify(name):
 # pipeline de auditoria
 
 def _field(a, name):
+    """Obtiene un atributo/clave de un objeto que puede ser un dict o una instancia.
+
+    Args:
+        a: dict o instancia de la que leer `name`.
+        name: nombre del campo a buscar.
+
+    Returns:
+        El valor encontrado, o None si no existe.
+    """
     if isinstance(a, dict):
         return a.get(name)
     return getattr(a, name, None)
 
 
 def _resolve_xgb(m, _depth=0, _seen=None):
+    """Busca recursivamente el XGBClassifier interno adentro de wrappers, calibradores, listas y dicts.
+
+    Args:
+        m: objeto donde buscar (modelo, wrapper, dict, lista, o el propio XGBClassifier).
+        _depth: profundidad de recursion actual (uso interno, corta en 6).
+        _seen: set de ids ya visitados, para no ciclar (uso interno).
+
+    Returns:
+        El `XGBClassifier` (o cualquier objeto con `get_booster`) encontrado, o None si
+        no hay ninguno adentro de `m`.
+    """
     # busca recursivamente el xgbclassifier adentro de wrappers, calibradores, listas y dicts
     if _seen is None:
         _seen = set()
@@ -95,6 +132,24 @@ def _resolve_xgb(m, _depth=0, _seen=None):
 
 
 def cargar_df_y_config(ruta_dataset, ruta_artifact):
+    """Carga el dataset con features y extrae las features/hiperparametros del artefacto final.
+
+    Del artefacto solo se usan las features y los hiperparametros del componente
+    XGBoost; el modelo en si se reentrena despues (`preparar_y_entrenar`), dejando
+    afuera las ultimas peleas para poder auditar predicciones genuinamente OOS.
+
+    Args:
+        ruta_dataset: ruta al CSV con features (`dataset_features.csv`).
+        ruta_artifact: ruta al artefacto (`final_artifact.pkl`).
+
+    Returns:
+        (df, feats, best_config): el dataset, la lista de features, y el dict de
+        hiperparametros de XGBoost (max_depth/min_child_weight ya casteados a int).
+
+    Raises:
+        ValueError: si el artefacto no tiene un modelo, o si no se encuentra un
+            XGBClassifier adentro de ese modelo.
+    """
     # del artefacto solo saco features e hiperparametros; el modelo se reentrena despues
     df = pd.read_csv(ruta_dataset, parse_dates=["event_date"])
     try:
@@ -125,6 +180,19 @@ def cargar_df_y_config(ruta_dataset, ruta_artifact):
 
 
 def _agregar_medias(X_all, df_sorted, feats):
+    """Reconstruye las columnas `media_X` de la reparametrizacion de modelo_final que no vienen en el CSV.
+
+    Sin esto, `reindex(columns=feats)` las llenaria de ceros en silencio.
+
+    Args:
+        X_all: DataFrame de features (dummies ya aplicadas), a completar.
+        df_sorted: DataFrame original, con las columnas `f1_X`/`f2_X` de las que salen las medias.
+        feats: lista de features del artefacto (se buscan las que empiezan con "media_").
+
+    Returns:
+        `X_all` con las columnas `media_X` agregadas donde fue posible reconstruirlas
+        (imprime un aviso si alguna quedo sin su par f1/f2).
+    """
     # reconstruye las columnas media_X de la reparametrizacion de modelo_final,
     # que no existen en dataset_features.csv; sin esto el reindex las llena de ceros
     faltantes = 0
@@ -142,6 +210,25 @@ def _agregar_medias(X_all, df_sorted, feats):
 
 
 def preparar_y_entrenar(df, feats, best_config, target, test_n, seed):
+    """Arma el feature set completo y reentrena el modelo dejando afuera las ultimas `test_n` peleas.
+
+    Encodea todo el dataset junto (para que las dummies sean consistentes entre
+    train/val/test), reserva las ultimas `test_n` peleas como test genuinamente OOS, y
+    un 10% del resto como validacion.
+
+    Args:
+        df: dataset con features.
+        feats: lista de features del artefacto.
+        best_config: hiperparametros de XGBoost.
+        target: columna target.
+        test_n: cantidad de peleas mas recientes a dejar afuera del reentreno.
+        seed: semilla del modelo.
+
+    Returns:
+        (df_sorted, X_te, meta_te, model, inner): el dataset ordenado por fecha, las
+        features y metadata del tramo de test, el `XGBoostModel` reentrenado, y su
+        XGBClassifier interno (para SHAP).
+    """
     # encodea todo junto para que las dummies sean consistentes, dropea identificadores
     df_sorted = df.sort_values("event_date").reset_index(drop=True)
     drop = [c for c in utils.DEFAULT_DROP if c in df_sorted.columns]
@@ -168,6 +255,25 @@ def preparar_y_entrenar(df, feats, best_config, target, test_n, seed):
 
 def seleccionar_y_predecir(X_te, meta_te, model, inner, feats, target,
                            n_fights, min_fights, seed):
+    """Elige una muestra aleatoria de peleas maduras del tramo de test, predice y calcula SHAP.
+
+    Args:
+        X_te: features del tramo de test (de `preparar_y_entrenar`).
+        meta_te: metadata del tramo de test (mismo orden que `X_te`).
+        model: modelo reentrenado (`XGBoostModel`).
+        inner: XGBClassifier interno de `model` (para `shap.TreeExplainer`).
+        feats: lista de features del modelo.
+        target: columna target.
+        n_fights: cantidad de peleas a muestrear.
+        min_fights: peleas previas minimas de ambos peleadores para ser elegible.
+        seed: semilla del muestreo aleatorio.
+
+    Returns:
+        (resultados, shap_vals, X_s, meta_s, elegibles): tabla con una fila por pelea
+        elegida (fecha, nombres, probabilidad, prediccion, resultado real, acierto),
+        los valores SHAP (espacio de margin, positivo = a favor de f1) de esas peleas,
+        sus features/metadata, y los indices de todas las peleas elegibles del tramo.
+    """
     mat = (meta_te["f1_total_fights_before"].fillna(0) >= min_fights) & (meta_te["f2_total_fights_before"].fillna(0) >= min_fights)
     elegibles = np.where(mat.to_numpy())[0]
 
@@ -203,11 +309,32 @@ def seleccionar_y_predecir(X_te, meta_te, model, inner, feats, target,
 
 
 def fotos_faltantes(nombres, photo_dir):
+    """Peleadores sin foto valida en el directorio.
+
+    Args:
+        nombres: lista de nombres de peleadores a chequear.
+        photo_dir: carpeta con las fotos.
+
+    Returns:
+        Lista de nombres para los que `load_fighter_image` no encontro/pudo leer una foto.
+    """
     # peleadores sin foto valida en el directorio
     return [n for n in nombres if load_fighter_image(n, photo_dir) is None]
 
 
 def revisar_fotos(nombres, photo_dir, cols=6, out_path=None, show=True):
+    """Arma un contact sheet (grilla de miniaturas) para detectar fotos equivocadas o faltantes de un vistazo.
+
+    Args:
+        nombres: lista de nombres de peleadores a mostrar.
+        photo_dir: carpeta con las fotos.
+        cols: cantidad de columnas de la grilla.
+        out_path: si se pasa, guarda la figura ahi.
+        show: si True, llama a `plt.show()`.
+
+    Returns:
+        `out_path` (o None si no se guardo).
+    """
     # contact sheet para detectar fotos equivocadas o faltantes de un vistazo
     import math
     rows = max(1, math.ceil(len(nombres) / cols))
@@ -238,6 +365,21 @@ def revisar_fotos(nombres, photo_dir, cols=6, out_path=None, show=True):
 # carga y recorte de fotos para el render
 
 def load_fighter_image(name, photo_dir, bg="#ffffff"):
+    """Carga la foto de un peleador por nombre (matching por slug, con fallback difuso).
+
+    Busca primero el slug exacto del nombre entre los archivos de `photo_dir`; si no
+    matchea, prueba archivos cuyo slug sea prefijo/sufijo del buscado. Las headshots
+    con canal alfa (fondo transparente) se aplastan sobre `bg`.
+
+    Args:
+        name: nombre del peleador.
+        photo_dir: carpeta con las fotos (png/jpg/jpeg/webp).
+        bg: color de fondo sobre el que aplastar la transparencia.
+
+    Returns:
+        Array de imagen RGB (uint8), o None si no hay carpeta, no hay match, o la
+        imagen no se pudo leer.
+    """
     if not photo_dir or not os.path.isdir(photo_dir):
         return None
     slug = slugify(name)
@@ -272,6 +414,15 @@ def load_fighter_image(name, photo_dir, bg="#ffffff"):
 
 
 def crop_portrait(img, target_ratio=0.66):
+    """Recorta una imagen al centro para forzar un aspect ratio (ancho/alto) dado.
+
+    Args:
+        img: array de imagen (H, W, C).
+        target_ratio: aspect ratio (ancho/alto) deseado.
+
+    Returns:
+        La imagen recortada al centro (por ancho o por alto, segun cual sobre).
+    """
     h, w = img.shape[:2]
     if w / h > target_ratio:
         new_w = int(h * target_ratio)
@@ -285,6 +436,15 @@ def crop_portrait(img, target_ratio=0.66):
 # features para los ejes del hexagono
 
 def prettify_feature(feat):
+    """Nombre corto y legible de una feature, para usar como etiqueta de eje del hexagono.
+
+    Args:
+        feat: nombre tecnico de la feature (con prefijo diff_/media_/f1_/f2_).
+
+    Returns:
+        Etiqueta en mayusculas, sin prefijo, con abreviaturas comunes aplicadas,
+        recortada a 13 caracteres.
+    """
     base = feat
     for p in ("diff_", "media_", "f1_", "f2_"):
         if base.startswith(p):
@@ -298,6 +458,15 @@ def prettify_feature(feat):
 
 
 def resolve_pair_columns(feat, df_columns):
+    """Dado el nombre de una feature (diff_/media_/f1_/f2_), encuentra su par `f1_X`/`f2_X` en el dataset crudo.
+
+    Args:
+        feat: nombre de la feature del modelo.
+        df_columns: columnas disponibles en el DataFrame de referencia (crudo).
+
+    Returns:
+        (f1col, f2col) si ambas existen en `df_columns`, o None si no se puede resolver el par.
+    """
     if feat.startswith("diff_"):
         base = feat[5:]
     elif feat.startswith("media_"):
@@ -313,6 +482,18 @@ def resolve_pair_columns(feat, df_columns):
 
 
 def feature_orientation(df, f1col, f2col, target):
+    """Signo de la correlacion entre `f1col - f2col` y el target, para saber si "mas alto es mejor" en esa feature.
+
+    Args:
+        df: DataFrame de referencia (historico) con `f1col`, `f2col` y `target`.
+        f1col: columna del lado f1.
+        f2col: columna del lado f2.
+        target: columna target (1 = gano f1).
+
+    Returns:
+        1.0 si un valor mas alto de la diferencia se asocia a que gane f1 (o si no hay
+        suficiente evidencia), -1.0 si se asocia a lo contrario.
+    """
     d = (df[f1col] - df[f2col]).to_numpy(dtype=float)
     y = df[target].to_numpy(dtype=float)
     m = np.isfinite(d) & np.isfinite(y)
@@ -323,6 +504,16 @@ def feature_orientation(df, f1col, f2col, target):
 
 
 def percentile_score(value, ref, orientation):
+    """Percentil de un valor contra una distribucion de referencia, orientado segun si "mas alto es mejor".
+
+    Args:
+        value: valor a ubicar.
+        ref: array de valores de referencia (ej. la union de ambos lados, historico).
+        orientation: 1.0 (mas alto = mejor) o -1.0 (mas bajo = mejor), ver `feature_orientation`.
+
+    Returns:
+        Score en [0, 1]; 0.5 si `value` no es finito o `ref` esta vacia.
+    """
     ref = ref[np.isfinite(ref)]
     if ref.size == 0 or not np.isfinite(value):
         return 0.5
@@ -333,6 +524,16 @@ def percentile_score(value, ref, orientation):
 
 
 def axis_points(scores, R):
+    """Puntos (x, y) de un radar/hexagono a partir de scores en [0, 1] distribuidos en un circulo.
+
+    Args:
+        scores: lista de scores en [0, 1], uno por eje.
+        R: radio maximo del radar (score=1 cae en el borde).
+
+    Returns:
+        (pts, angs): array (n, 2) de coordenadas cartesianas, y la lista de angulos
+        (en radianes) de cada eje, arrancando arriba (90°) e ir en sentido horario.
+    """
     n = len(scores)
     angs = [np.deg2rad(90 - k * 360.0 / n) for k in range(n)]
     pts = np.array([(R * s * np.cos(a), R * s * np.sin(a)) for s, a in zip(scores, angs)])
@@ -342,6 +543,17 @@ def axis_points(scores, R):
 # dibujo
 
 def _mut_aspect(ax):
+    """`mutation_aspect` para que un `FancyBboxPatch` de esquinas redondeadas salga circular en un axes no cuadrado.
+
+    `FancyBboxPatch` redondea en coordenadas de datos: en un axes no cuadrado las
+    esquinas salen elipticas sin esta correccion.
+
+    Args:
+        ax: Axes de matplotlib.
+
+    Returns:
+        El `mutation_aspect` a pasarle al `FancyBboxPatch`.
+    """
     # FancyBboxPatch redondea en coordenadas de datos: en un axes no cuadrado las
     # esquinas salen elipticas. esto devuelve el mutation_aspect que las hace circulares
     fig = ax.get_figure()
@@ -355,6 +567,17 @@ def _mut_aspect(ax):
 
 
 def _radial_img(c_in, c_out, n=256, power=1.0):
+    """Imagen cuadrada con un gradiente radial entre dos colores.
+
+    Args:
+        c_in: color en el centro (cualquier formato que entienda `to_rgb`).
+        c_out: color en el borde.
+        n: resolucion de la imagen (n x n).
+        power: exponente aplicado al radio normalizado, para curvar la transicion.
+
+    Returns:
+        Array (n, n, 3) con el gradiente radial.
+    """
     y, x = np.mgrid[0:n, 0:n]
     cx = (n - 1) / 2
     r = np.sqrt((x - cx) ** 2 + (y - cx) ** 2) / (n / 2)
@@ -364,6 +587,11 @@ def _radial_img(c_in, c_out, n=256, power=1.0):
 
 
 def draw_bg(fig):
+    """Dibuja el fondo de toda la figura: gradiente radial oscuro con vetas rojas en las esquinas.
+
+    Args:
+        fig: figura de matplotlib sobre la que dibujar.
+    """
     # fondo de toda la figura: gradiente radial oscuro con vetas rojas en las esquinas
     ax = fig.add_axes([0, 0, 1, 1], zorder=-10)
     ax.axis("off")
@@ -377,6 +605,12 @@ def draw_bg(fig):
 
 
 def draw_backdrop(ax, R):
+    """Dibuja el halo rojo detras del radar y el anillo exterior con ticks.
+
+    Args:
+        ax: Axes central donde va el radar.
+        R: radio del radar (referencia para el tamaño del halo y el anillo).
+    """
     # halo rojo detras del radar y anillo exterior con ticks
     glow = _radial_img("#471414", COL_BG, power=0.65)
     ext = R * 1.55
@@ -395,6 +629,13 @@ def draw_backdrop(ax, R):
 
 
 def draw_grid(ax, R, n_axes=6):
+    """Dibuja la grilla poligonal del radar: anillos concentricos y los ejes desde el centro.
+
+    Args:
+        ax: Axes central donde va el radar.
+        R: radio del radar.
+        n_axes: cantidad de ejes/features a mostrar.
+    """
     base = [np.deg2rad(90 - k * 360.0 / n_axes) for k in range(n_axes)]
     for lv in [0.2, 0.4, 0.6, 0.8]:
         ring = [(R * lv * np.cos(a), R * lv * np.sin(a)) for a in base]
@@ -406,6 +647,16 @@ def draw_grid(ax, R, n_axes=6):
 
 
 def gradient_polygon(ax, pts, c_lo, c_hi, alpha, edge):
+    """Dibuja un poligono (el area de un peleador en el radar) con relleno degrade y borde con glow.
+
+    Args:
+        ax: Axes central donde va el radar.
+        pts: array (n, 2) de vertices del poligono, ver `axis_points`.
+        c_lo: color del relleno en la parte inferior del bounding box.
+        c_hi: color del relleno en la parte superior.
+        alpha: opacidad del relleno.
+        edge: color del borde (y del glow).
+    """
     # relleno con gradiente vertical clipeado al poligono y borde con glow
     xs, ys = pts[:, 0], pts[:, 1]
     x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
@@ -430,6 +681,15 @@ def gradient_polygon(ax, pts, c_lo, c_hi, alpha, edge):
 
 
 def draw_photo(ax, img, name, c_lo, c_hi):
+    """Dibuja el panel lateral de un peleador: su foto (o silueta si falta), con marco y nombre.
+
+    Args:
+        ax: Axes lateral (izquierdo o derecho) donde dibujar.
+        img: array de imagen del peleador (de `load_fighter_image`), o None.
+        name: nombre del peleador, mostrado en la etiqueta inferior.
+        c_lo: color del degrade/etiqueta (tono oscuro).
+        c_hi: color del marco/silueta (tono claro/saturado).
+    """
     ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis("off")
     asp = _mut_aspect(ax)
     bx, by, bw, bh = 0.07, 0.20, 0.86, 0.72
@@ -456,6 +716,28 @@ def draw_photo(ax, img, name, c_lo, c_hi):
 
 def render_fight_card(meta_row, df_ref, feats, sv, row, target,
                       top_k=6, photo_dir=None, out_path=None, show=False):
+    """Arma la tarjeta completa de una pelea: fotos, hexagono con los features que mas pesaron, y cabecera.
+
+    Elige los `top_k` features con mayor `|shap|`, y para cada uno ubica a ambos
+    peleadores en un percentil (respecto al historico) orientado a favor de quien
+    pinta mejor en esa feature; si el feature no tiene un par f1/f2 resoluble, usa la
+    magnitud del propio shap como proxy.
+
+    Args:
+        meta_row: fila de metadata de la pelea (con las columnas crudas f1_X/f2_X).
+        df_ref: DataFrame historico usado como referencia para los percentiles.
+        feats: lista de features del modelo (mismo orden que `sv`).
+        sv: array de valores SHAP de esta pelea (uno por feature).
+        row: fila de `resultados` (fecha, f1, f2, p_f1_gana, pred, [real, acierto]).
+        target: columna target (usada por `feature_orientation`).
+        top_k: cantidad de features a mostrar en el hexagono.
+        photo_dir: carpeta con las fotos de los peleadores.
+        out_path: si se pasa, guarda la figura ahi.
+        show: si True, llama a `plt.show()`.
+
+    Returns:
+        `out_path` (o None si no se guardo).
+    """
     f1, f2 = row["f1"], row["f2"]
     p1 = float(row["p_f1_gana"])
     pred_f1 = row["pred"] == "f1"
@@ -547,6 +829,23 @@ def render_fight_card(meta_row, df_ref, feats, sv, row, target,
 
 def generar_tarjetas(resultados, meta_s, df_sorted, feats, shap_vals, target,
                      out_dir, photo_dir=None, top_k=6, show=True):
+    """Genera y guarda una tarjeta (`render_fight_card`) por cada pelea de `resultados`.
+
+    Args:
+        resultados: DataFrame de `seleccionar_y_predecir`/`predecir_evento`.
+        meta_s: metadata de esas mismas peleas (mismo orden que `resultados`).
+        df_sorted: DataFrame historico usado como referencia para los percentiles.
+        feats: lista de features del modelo.
+        shap_vals: array de valores SHAP, una fila por pelea.
+        target: columna target.
+        out_dir: carpeta donde guardar los PNG.
+        photo_dir: carpeta con las fotos de los peleadores.
+        top_k: cantidad de features a mostrar por tarjeta.
+        show: si True, muestra cada tarjeta ademas de guardarla.
+
+    Returns:
+        Lista de rutas de los PNG generados.
+    """
     os.makedirs(out_dir, exist_ok=True)
     paths = []
     for j in range(len(resultados)):
@@ -563,16 +862,43 @@ def generar_tarjetas(resultados, meta_s, df_sorted, feats, shap_vals, target,
 # prediccion de eventos futuros
 
 def _norm_nombre(s):
+    """Normaliza un nombre para matching: sin acentos, solo letras, minusculas.
+
+    Args:
+        s: nombre a normalizar.
+
+    Returns:
+        String normalizado (solo caracteres alfabeticos en minuscula).
+    """
     s = strip_accents(str(s)).lower()
     return "".join(c for c in s if c.isalpha())
 
 
 def _clave_tokens(s):
+    """Clave de matching insensible al orden de las palabras (ej. "Wang Cong" y "Cong Wang" dan lo mismo).
+
+    Args:
+        s: nombre a normalizar.
+
+    Returns:
+        String con los tokens normalizados y ordenados alfabeticamente, concatenados.
+    """
     # clave insensible al orden de las palabras: "Wang Cong" y "Cong Wang" dan lo mismo
     return "".join(sorted(_norm_nombre(t) for t in str(s).split()))
 
 
 def _indexar_peleadores(df_raw):
+    """Indexa la ultima aparicion de cada peleador en el dataset crudo, con sus atributos estaticos.
+
+    Args:
+        df_raw: dataset crudo, con columnas `f1_/f2_name`, `dob`, `stance`, `height_cm`,
+            `reach_cm`, `weight_lbs`, `fighter_1_id`/`fighter_2_id` y `event_date`.
+
+    Returns:
+        (idx, idx_tok): dos dicts que mapean, respectivamente, el nombre normalizado
+        (`_norm_nombre`) y la clave insensible al orden de palabras (`_clave_tokens`)
+        a la fila mas reciente de ese peleador.
+    """
     # ultima aparicion de cada peleador en el dataset crudo, con atributos estaticos
     regs = []
     for side, fid_col in [("f1", "fighter_1_id"), ("f2", "fighter_2_id")]:
@@ -599,6 +925,30 @@ def _indexar_peleadores(df_raw):
 def construir_features_evento(peleas, event_date, ruta_dataset="../data/dataset.csv",
                               ruta_fights="../data/fights.csv", ruta_rounds="../data/rounds.csv",
                               aliases=None):
+    """Inyecta una cartelera futura como filas sinteticas y corre el mismo pipeline de feature engineering.
+
+    Como todas las features son "antes de la pelea", el pipeline calcula el estado
+    actual de cada peleador sin leakage: los ratings pre-pelea se registran antes de
+    usar el resultado, asi que el placeholder `fighter_1_won=0` de las filas sinteticas
+    nunca contamina las features. Matchea cada nombre de `peleas` contra el historial
+    del dataset (exacto, por alias, o por clave insensible al orden de palabras).
+
+    Args:
+        peleas: lista de dicts `{"f1":..., "f2":..., "weight_class":..., "num_rounds": opcional}`.
+        event_date: fecha del evento a predecir.
+        ruta_dataset: ruta al dataset crudo (`data/dataset.csv`); default relativo a
+            `notebooks/` (unico caller: `auditoria_predicciones.ipynb`).
+        ruta_fights: ruta a `data/fights.csv`.
+        ruta_rounds: ruta a `data/rounds.csv`.
+        aliases: dict opcional `{nombre_como_lo_escribiste: nombre_como_esta_en_el_dataset}`.
+
+    Returns:
+        DataFrame con las peleas historicas + las inyectadas, ya con todo el feature
+        engineering aplicado (mismo pipeline que `modelo_final.ipynb`).
+
+    Raises:
+        ValueError: si ninguna pelea de `peleas` pudo matchearse contra el dataset.
+    """
     # defaults relativos a notebooks/ (unico caller: auditoria_predicciones.ipynb),
     # que es donde vive data/ un nivel arriba
     # inyecta las peleas futuras como filas sinteticas en el dataset crudo y corre
@@ -620,6 +970,7 @@ def construir_features_evento(peleas, event_date, ruta_dataset="../data/dataset.
     idx, idx_tok = _indexar_peleadores(df)
 
     def buscar(nombre):
+        """Resuelve un nombre contra el indice: tal cual, luego por alias, luego por clave insensible al orden."""
         # prueba el nombre tal cual, despues el alias, y por ultimo la clave
         # insensible al orden de palabras; el alias nunca pisa un match exacto
         candidatos = [nombre]
@@ -688,6 +1039,15 @@ def construir_features_evento(peleas, event_date, ruta_dataset="../data/dataset.
 
 
 def _a_espacio_modelo(df):
+    """Replica la Seccion 7 de modelo_final: saca glicko2 y reparametriza tripletes f1/f2/diff a (diff, media).
+
+    Args:
+        df: DataFrame con features ya calculadas (salida de `construir_features_evento`
+            o el pipeline de `modelo_final.ipynb`).
+
+    Returns:
+        `df` en el mismo espacio de features que usa el modelo de produccion.
+    """
     # replica la seccion 7 de modelo_final: sin glicko2 y tripletes f1/f2/diff a (diff, media)
     df = df.drop(columns=[c for c in df.columns if "glicko2" in c])
     excluir = {"total_fights_before"}
@@ -705,16 +1065,55 @@ def _a_espacio_modelo(df):
 
 
 def _matriz(frame, feats):
+    """Reindexa un DataFrame a la lista de features del modelo y castea todo a numerico.
+
+    Args:
+        frame: DataFrame de origen.
+        feats: lista de columnas esperadas por el modelo.
+
+    Returns:
+        DataFrame con exactamente las columnas de `feats` (0 donde falten), numerico.
+    """
     X = frame.reindex(columns=feats, fill_value=0)
     return X.apply(pd.to_numeric, errors="coerce")
 
 
 def _p1(model, X):
+    """P(gana f1) en 1-D, sea cual sea la forma que devuelva predict_proba.
+
+    Args:
+        model: cualquier modelo con `predict_proba`.
+        X: features.
+
+    Returns:
+        Array 1-D con P(gana f1).
+    """
     p = np.asarray(model.predict_proba(X))
     return p[:, 1] if p.ndim == 2 else p
 
 
 def predecir_evento(df_fe, feats, best_config, target, seed, val_frac=0.1):
+    """Reentrena el blend logistic+xgboost de produccion y predice las peleas futuras inyectadas.
+
+    Replica el `train_predict_fn` de `modelo_final.ipynb`: XGBoost + logistic en blend
+    50/50, calibrado con isotonic sobre el ultimo tramo de validacion temporal
+    (excluyendo las filas sinteticas del evento, que van todas a prediccion). El SHAP
+    de las tarjetas sale del componente XGBoost del blend.
+
+    Args:
+        df_fe: DataFrame de `construir_features_evento` (historico + evento inyectado).
+        feats: lista de features del modelo.
+        best_config: hiperparametros de XGBoost.
+        target: columna target.
+        seed: semilla del modelo.
+        val_frac: fraccion del historico (mas reciente) usada como validacion/calibracion.
+
+    Returns:
+        (resultados, shap_vals, X_pr, meta_fe, df_ref): tabla con una fila por pelea del
+        evento (fecha, nombres, probabilidad, prediccion), los valores SHAP de esas
+        peleas, sus features, su metadata, y el DataFrame historico (sin las filas
+        sinteticas) para usar como referencia en `render_fight_card`.
+    """
     # replica train_predict_fn de modelo_final: xgboost + logistic en blend 50/50,
     # calibrado con isotonica sobre el ultimo tramo de validacion temporal.
     # el shap de las tarjetas sale del componente xgboost del blend.

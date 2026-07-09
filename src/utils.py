@@ -9,12 +9,38 @@ from sklearn.metrics import accuracy_score, roc_auc_score
 
 
 def _encode_like(X, col, ref_cols):
+    """One-hot encodea una columna categorica reindexada contra columnas de referencia ya fijas.
+
+    Args:
+        X: DataFrame que contiene `col`.
+        col: nombre de la columna categorica a encodear.
+        ref_cols: columnas dummy de referencia (tipicamente las de train), para que
+            eval/test queden con exactamente las mismas columnas aunque les falten o
+            sobren categorias.
+
+    Returns:
+        DataFrame con `col` reemplazada por sus dummies reindexadas.
+    """
     dummies = pd.get_dummies(X[col], prefix=col, drop_first=True)
     dummies = dummies.reindex(columns=ref_cols, fill_value=0)
     return pd.concat([X.drop(columns=col), dummies], axis=1)
 
 
 def balance_dataset(df, target="fighter_1_won"):
+    """Duplica el dataset intercambiando las esquinas f1/f2 de cada pelea (data augmentation).
+
+    Por cada fila original agrega una fila espejo con f1 y f2 invertidos (columnas
+    `f1_*`/`f2_*` renombradas, `fighter_1_id`/`fighter_2_id` swapeados, target invertido
+    y las columnas `diff_*` negadas), asi el modelo deja de aprender un sesgo de
+    "quien es f1" y ve cada pelea desde ambos lados.
+
+    Args:
+        df: DataFrame con las columnas f1_*/f2_*/diff_* y el target.
+        target: columna target a invertir en las filas espejo.
+
+    Returns:
+        DataFrame con el doble de filas (original + espejo), mismas columnas que `df`.
+    """
     rename = {}
     for col in df.columns:
         if col.startswith("f1_"):
@@ -36,6 +62,26 @@ def balance_dataset(df, target="fighter_1_won"):
 
 
 def temporal_split(df, eval_size=0.1, test_size=0.1, date_col="event_date", target="fighter_1_won", drop_cols=None, augment_train=False, verbose=True):
+    """Split temporal canonico del proyecto: train / eval / test ordenados por fecha, sin mezclar.
+
+    Ordena por `date_col` y corta en tres tramos consecutivos (train mas viejo, test mas
+    nuevo), para que nunca haya leakage del futuro hacia el pasado. Opcionalmente
+    aumenta train con `balance_dataset`. Delega en `to_features` la seleccion final de
+    columnas y la codificacion de categoricas.
+
+    Args:
+        df: DataFrame completo, con `date_col` y `target`.
+        eval_size: fraccion del dataset para el tramo de validacion.
+        test_size: fraccion del dataset para el tramo de test (el mas nuevo).
+        date_col: columna de fecha usada para ordenar y cortar.
+        target: columna target.
+        drop_cols: columnas extra a excluir del feature set, ademas de `DEFAULT_DROP`.
+        augment_train: si True, aplica `balance_dataset` solo sobre train.
+        verbose: si True, imprime los cortes de fecha y el tamano de cada tramo.
+
+    Returns:
+        (X_train, X_eval, X_test, y_train, y_eval, y_test), tal como los arma `to_features`.
+    """
     df = df.sort_values(date_col).reset_index(drop=True)
     n = len(df)
 
@@ -73,6 +119,23 @@ DEFAULT_DROP = [
 ]
 
 def to_features(train, eval_, test, date_col="event_date", target="fighter_1_won", drop_cols=None):
+    """Separa train/eval/test ya cortados en X/y, con metadata e identificadores afuera del feature set.
+
+    Dropea `DEFAULT_DROP` (metadata, identificadores, y cualquier columna que sea
+    resultado de la pelea) mas `drop_cols`, one-hot encodea las categoricas restantes
+    (ref = las categorias vistas en train) y castea todo a numerico.
+
+    Args:
+        train: DataFrame de entrenamiento.
+        eval_: DataFrame de validacion.
+        test: DataFrame de test.
+        date_col: no se usa para filtrar aca (ya viene cortado), solo por simetria de firma.
+        target: columna target a extraer como y.
+        drop_cols: columnas extra a excluir del feature set, ademas de `DEFAULT_DROP`.
+
+    Returns:
+        (X_train, X_eval, X_test, y_train, y_eval, y_test).
+    """
 
     default_drop = DEFAULT_DROP
     drop_cols = list(set(default_drop + (drop_cols or [])))
@@ -102,6 +165,18 @@ def to_features(train, eval_, test, date_col="event_date", target="fighter_1_won
 
 
 def compare_boosting(X_train, X_eval, y_train, y_eval, seed=0):
+    """Entrena xgboost/lightgbm/catboost/histgbm con early stopping y compara accuracy/AUC en eval.
+
+    Args:
+        X_train: features de entrenamiento.
+        X_eval: features de validacion (early stopping + metricas).
+        y_train: target de entrenamiento.
+        y_eval: target de validacion.
+        seed: semilla de los 4 modelos.
+
+    Returns:
+        DataFrame con una fila por modelo (model, accuracy, roc_auc), ordenado por AUC descendente.
+    """
     models = {
         "xgboost": XGBClassifier(eval_metric="logloss", n_estimators=1000, early_stopping_rounds=50, random_state=seed),
         "lightgbm": LGBMClassifier(n_estimators=1000, verbose=-1, random_state=seed),
@@ -130,6 +205,14 @@ def compare_boosting(X_train, X_eval, y_train, y_eval, seed=0):
 
 
 def plot_scores(results, label_col, title=""):
+    """Grafico de barras horizontales de accuracy por configuracion (y por modelo, si aplica).
+
+    Args:
+        results: DataFrame con al menos `label_col` y una columna "accuracy"; si tiene
+            columna "model", separa cada barra por config + modelo.
+        label_col: columna a usar como etiqueta de cada configuracion.
+        title: titulo del grafico.
+    """
     # barras de accuracy por configuracion, separando por modelo si esa columna existe
     data = results.copy()
     if "model" in data.columns:
@@ -148,6 +231,18 @@ def plot_scores(results, label_col, title=""):
     plt.show()
 
 def _prepare_fold(train, valid, target="fighter_1_won", drop_cols=None, augment_train=False):
+    """Arma X/y de un fold de CV/walk-forward con el mismo drop y encoding que `to_features`.
+
+    Args:
+        train: DataFrame de entrenamiento del fold.
+        valid: DataFrame de validacion del fold.
+        target: columna target.
+        drop_cols: columnas extra a excluir del feature set, ademas de `DEFAULT_DROP`.
+        augment_train: si True, aplica `balance_dataset` solo sobre train.
+
+    Returns:
+        (X_train, X_valid, y_train, y_valid).
+    """
     if augment_train:
         train = balance_dataset(train, target).sample(frac=1, random_state=0).reset_index(drop=True)
 
@@ -174,6 +269,19 @@ def _prepare_fold(train, valid, target="fighter_1_won", drop_cols=None, augment_
     return X_train, X_valid, y_train, y_valid
 
 def temporal_cv_folds(df, n_folds=4, test_size=0.1, date_col="event_date"):
+    """Folds de CV temporal (expanding window) sobre el periodo de desarrollo, dejando el test final afuera.
+
+    Args:
+        df: DataFrame completo, con `date_col`.
+        n_folds: cantidad de folds a generar.
+        test_size: fraccion final del dataset excluida por completo (el test reservado).
+        date_col: columna de fecha usada para ordenar y cortar.
+
+    Returns:
+        Lista de `n_folds` tuplas `(train, valid)` (DataFrames), en orden cronologico:
+        cada fold de validacion es un tramo del 10% de la dev, y su train es todo lo
+        anterior a ese tramo (ventana expansiva).
+    """
     # expanding window sobre la porcion de desarrollo, el test final queda afuera
     df = df.sort_values(date_col).reset_index(drop=True)
     n = len(df)
@@ -194,6 +302,23 @@ def temporal_cv_folds(df, n_folds=4, test_size=0.1, date_col="event_date"):
 from concurrent.futures import ThreadPoolExecutor
 
 def tune_xgboost_cv(df, n_iter=40, n_folds=4, augment_train=True, seed=0, n_threads=8):
+    """Random search de hiperparametros de XGBoost con CV temporal expansiva, en paralelo por config.
+
+    Muestrea `n_iter` combinaciones del espacio de hiperparametros y evalua cada una
+    sobre los `n_folds` de `temporal_cv_folds` (mismos folds para todas las configs).
+
+    Args:
+        df: DataFrame de desarrollo completo (antes del split), con `date_col`/target.
+        n_iter: cantidad de combinaciones de hiperparametros a probar.
+        n_folds: cantidad de folds de CV temporal.
+        augment_train: si True, aumenta el train de cada fold con `balance_dataset`.
+        seed: semilla del sampleo de hiperparametros y de los modelos.
+        n_threads: cantidad de configs evaluadas en paralelo (threads).
+
+    Returns:
+        DataFrame con una fila por combinacion probada (hiperparametros + auc_mean/std,
+        acc_mean/std, mean_best_iteration), ordenado por acc_mean descendente.
+    """
     rng = np.random.default_rng(seed)
     space = {
         "max_depth": [2, 3, 4, 5, 6, 8, 10, 12, 14],
