@@ -7,7 +7,8 @@ Funciones para la auditoria de predicciones del modelo final:
     pesaron en la decision, un poligono por peleador, tema oscuro con glow)
   - fotos: carga manual de headshots desde photo_dir, contact sheet de revision
 
-Va en la raiz del proyecto, al lado de models.py, utils.py y apuestas.py.
+Vive en src/, al lado de models.py, utils.py y betting/. Solo lo usa
+notebooks/auditoria_predicciones.ipynb.
 """
 
 import os
@@ -595,9 +596,11 @@ def _indexar_peleadores(df_raw):
     return idx, idx_tok
 
 
-def construir_features_evento(peleas, event_date, ruta_dataset="data/dataset.csv",
-                              ruta_fights="data/fights.csv", ruta_rounds="data/rounds.csv",
+def construir_features_evento(peleas, event_date, ruta_dataset="../data/dataset.csv",
+                              ruta_fights="../data/fights.csv", ruta_rounds="../data/rounds.csv",
                               aliases=None):
+    # defaults relativos a notebooks/ (unico caller: auditoria_predicciones.ipynb),
+    # que es donde vive data/ un nivel arriba
     # inyecta las peleas futuras como filas sinteticas en el dataset crudo y corre
     # el mismo pipeline de feature engineering de modelo_final. como las features son
     # todas "before", el pipeline les calcula el estado actual de cada peleador sin

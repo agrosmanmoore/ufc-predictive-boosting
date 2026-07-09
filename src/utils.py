@@ -101,17 +101,6 @@ def to_features(train, eval_, test, date_col="event_date", target="fighter_1_won
     return X_train, X_eval, X_test, y_train, y_eval, y_test
 
 
-def normalize_features(X_train, X_test):
-    numeric_cols = X_train.select_dtypes(include=[np.number]).columns
-    for col in numeric_cols:
-        mean = X_train[col].mean()
-        std = X_train[col].std()
-        if std > 0:
-            X_train[col] = (X_train[col] - mean) / std
-            X_test[col] = (X_test[col] - mean) / std
-    return None
-
-
 def compare_boosting(X_train, X_eval, y_train, y_eval, seed=0):
     models = {
         "xgboost": XGBClassifier(eval_metric="logloss", n_estimators=1000, early_stopping_rounds=50, random_state=seed),
@@ -249,32 +238,4 @@ def tune_xgboost_cv(df, n_iter=40, n_folds=4, augment_train=True, seed=0, n_thre
     with ThreadPoolExecutor(max_workers=n_threads) as ex:
         results = list(ex.map(evaluate, sampled))
 
-    return pd.DataFrame(results).sort_values("acc_mean", ascending=False).reset_index(drop=True)
-
-def compare_features_cv(df, configs, params, n_folds=4, augment_train=False, seed=0):
-    # compara sets de features con CV temporal y params fijos
-    # configs es un dict nombre -> lista de columnas a dropear
-    results = []
-    for name, drop in configs.items():
-        sub = df.drop(columns=[c for c in drop if c in df.columns])
-        folds = temporal_cv_folds(sub, n_folds=n_folds)
-        prepared = [_prepare_fold(tr, va, augment_train=augment_train) for tr, va in folds]
-        accs = []
-        aucs = []
-        for X_tr, X_va, y_tr, y_va in prepared:
-            model = XGBClassifier(
-                n_estimators=2000,
-                early_stopping_rounds=100,
-                eval_metric="logloss",
-                random_state=seed,
-                n_jobs=1,
-                **params,
-            )
-            model.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], verbose=False)
-            proba = model.predict_proba(X_va)[:, 1]
-            accs.append(accuracy_score(y_va, (proba >= 0.5).astype(int)))
-            aucs.append(roc_auc_score(y_va, proba))
-        results.append({"config": name, "n_features": sub.shape[1],
-                        "acc_mean": np.mean(accs), "acc_std": np.std(accs),
-                        "auc_mean": np.mean(aucs), "auc_std": np.std(aucs)})
     return pd.DataFrame(results).sort_values("acc_mean", ascending=False).reset_index(drop=True)

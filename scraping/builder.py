@@ -16,7 +16,7 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-DATA_DIR = Path(__file__).parent / "data"
+DATA_DIR = Path(__file__).parent.parent / "data"  # builder.py vive en scraping/, data/ en la raiz del proyecto
 SCRAPED_DIR = DATA_DIR / "scraped"
 DATA_DIR.mkdir(exist_ok=True)
 SCRAPED_DIR.mkdir(exist_ok=True)

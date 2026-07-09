@@ -28,10 +28,20 @@ SEED = 67
 # seleccion de apuestas y metricas base
 
 def _effective_implied(X, line, slippage):
-    # devuelve las prob implicitas (con vig) del lado elegido, opcionalmente
-    # mezcladas hacia el cierre para simular slippage de ejecucion.
-    # slippage en [0,1]: 0 = consigo la apertura pura, 1 = solo consigo el cierre.
-    # solo tiene sentido sobre line="open" (el cierre es el destino del movimiento).
+    """Probabilidades implicitas (con vig) del lado elegido de cada pelea.
+
+    Opcionalmente las mezcla hacia el cierre para simular slippage de ejecucion.
+    Solo tiene sentido con line="open" (el cierre es el destino del movimiento).
+
+    Args:
+        X: DataFrame con las columnas de odds (f1/f2_implied_prob_open/close).
+        line: "open" o "close" -- que cuota de referencia usar.
+        slippage: en [0, 1]. 0 = se consigue la apertura pura, 1 = solo se consigue
+            el cierre; valores intermedios mezclan linealmente apertura y cierre.
+
+    Returns:
+        (ip1, ip2): arrays numpy con la probabilidad implicita de f1 y f2.
+    """
     ip1 = X[f"f1_implied_prob_{line}"].to_numpy(dtype=float)
     ip2 = X[f"f2_implied_prob_{line}"].to_numpy(dtype=float)
     if slippage > 0.0 and line == "open":
@@ -45,9 +55,29 @@ def _effective_implied(X, line, slippage):
 def run_strategy(p, X, y_real, line="open", edge=0.0, overround_max=1.20,
                  stake="flat", kelly_frac=0.25, min_prior_fights=0,
                  slippage=0.0, mask=None):
-    # p: prob calibrada de que gana f1 (modelo sin odds)
-    # X: features (incluye columnas de odds usadas solo como payout/referencia)
-    # devuelve (placed, st, profit) alineados con el orden de las filas de X
+    """Aplica una estrategia de apuestas fila por fila y calcula el resultado de cada una.
+
+    Filtra por overround, madurez y mascara opcional, elige el lado con mejor EV por
+    encima del edge minimo, y dimensiona el stake (flat o kelly fraccional).
+
+    Args:
+        p: array con la probabilidad calibrada de que gane f1 (modelo, sin odds).
+        X: DataFrame con las features, incluidas las columnas de odds (payout/referencia).
+        y_real: array con el resultado real (1 si gano f1).
+        line: "open" o "close" -- cuota sobre la que se calcula el EV.
+        edge: EV minimo requerido para colocar la apuesta.
+        overround_max: overround maximo tolerado del mercado (filtra lineas raras).
+        stake: "flat" (1 unidad fija) o "kelly" (kelly fraccional).
+        kelly_frac: fraccion de kelly a usar cuando stake="kelly".
+        min_prior_fights: peleas previas minimas de AMBOS peleadores para poder apostar
+            (filtro de madurez; se ignora si "f1_total_fights_before" no esta en X).
+        slippage: ver `_effective_implied`.
+        mask: array booleano opcional para restringir sobre que filas se puede apostar.
+
+    Returns:
+        (placed, st, profit): arrays alineados con las filas de X -- si se aposto,
+        el stake usado, y la ganancia/perdida de esa apuesta.
+    """
     ip1, ip2 = _effective_implied(X, line, slippage)
     over = ip1 + ip2
     ok = np.isfinite(ip1) & np.isfinite(ip2) & (ip1 > 0) & (ip2 > 0) & (over >= 1.0) & (over <= overround_max)
@@ -79,6 +109,17 @@ def run_strategy(p, X, y_real, line="open", edge=0.0, overround_max=1.20,
 
 
 def summarize(placed, st, profit):
+    """Resume el resultado de una tanda de apuestas.
+
+    Args:
+        placed: array booleano, si se aposto en cada fila.
+        st: array con el stake usado en cada fila.
+        profit: array con la ganancia/perdida de cada fila.
+
+    Returns:
+        (n, staked, pnl, roi, hit): cantidad de apuestas, total apostado, ganancia
+        neta, ROI (pnl/staked) y hit rate (fraccion de apuestas ganadoras).
+    """
     n = int(placed.sum())
     staked = float(st[placed].sum())
     pnl = float(profit[placed].sum())
@@ -88,6 +129,14 @@ def summarize(placed, st, profit):
 
 
 def max_drawdown(profit):
+    """Maxima caida de la curva de capital acumulado (pico a valle).
+
+    Args:
+        profit: array con la ganancia/perdida de cada apuesta, en orden cronologico.
+
+    Returns:
+        El drawdown maximo, en las mismas unidades que profit.
+    """
     eq = np.cumsum(profit)
     if len(eq) == 0:
         return 0.0
@@ -95,6 +144,17 @@ def max_drawdown(profit):
 
 
 def reliability(p, y, bins=10):
+    """Puntos de un reliability diagram: probabilidad predicha media vs frecuencia real, por bin.
+
+    Args:
+        p: array con las probabilidades predichas.
+        y: array con el resultado real (0/1).
+        bins: cantidad de bins de ancho fijo sobre [0, 1].
+
+    Returns:
+        (xs, ys): arrays con la confianza media y la frecuencia real de cada bin que
+        junto mas de 5 observaciones (los demas se descartan por ruido).
+    """
     p = np.asarray(p, float)
     y = np.asarray(y, float)
     mm = np.isfinite(p)
@@ -113,8 +173,19 @@ def reliability(p, y, bins=10):
 # tests de significancia por remuestreo (bootstrap)
 
 def bootstrap_iid(profit_placed, B=2000, seed=SEED):
-    # remuestrea apuestas de forma independiente. asume que cada apuesta es iid.
-    # es el bootstrap original: optimista si hay estructura temporal o por evento.
+    """IC95 del PnL total via bootstrap iid (remuestrea apuestas de forma independiente).
+
+    Es el bootstrap mas simple: asume que cada apuesta es independiente, lo que es
+    optimista si hay estructura temporal o por evento (ver `bootstrap_block`/`bootstrap_event`).
+
+    Args:
+        profit_placed: array con el profit de las apuestas colocadas (ya filtradas).
+        B: cantidad de remuestreos.
+        seed: semilla del generador aleatorio.
+
+    Returns:
+        (ic95_lo, pnl_total, ic95_hi).
+    """
     x = np.asarray(profit_placed, float)
     if len(x) == 0:
         return 0.0, 0.0, 0.0
@@ -124,11 +195,22 @@ def bootstrap_iid(profit_placed, B=2000, seed=SEED):
 
 
 def bootstrap_block(profit_placed, block_len=None, B=2000, seed=SEED, ci=95):
-    # moving-block bootstrap circular: remuestrea tramos contiguos en vez de
-    # apuestas sueltas, asi conserva la autocorrelacion temporal de las ganancias.
-    # block_len por defecto ~ n**(1/3) (regla habitual). respeta el orden cronologico
-    # de profit_placed (las apuestas vienen ordenadas por fecha).
-    # ci: nivel de confianza del intervalo devuelto (95 -> percentiles 2.5/97.5).
+    """IC del PnL total via moving-block bootstrap circular.
+
+    Remuestrea tramos contiguos en vez de apuestas sueltas, asi conserva la
+    autocorrelacion temporal de las ganancias (mas honesto que `bootstrap_iid`
+    cuando las apuestas vienen ordenadas por fecha, que es el caso de este proyecto).
+
+    Args:
+        profit_placed: array con el profit de las apuestas colocadas, en orden cronologico.
+        block_len: largo del bloque; por defecto ~ n**(1/3) (regla habitual).
+        B: cantidad de remuestreos.
+        seed: semilla del generador aleatorio.
+        ci: nivel de confianza del intervalo devuelto (95 -> percentiles 2.5/97.5).
+
+    Returns:
+        (ic_lo, pnl_total, ic_hi).
+    """
     x = np.asarray(profit_placed, float)
     n = len(x)
     if n == 0:
@@ -149,9 +231,21 @@ def bootstrap_block(profit_placed, block_len=None, B=2000, seed=SEED, ci=95):
 
 
 def bootstrap_event(profit_placed, event_ids, B=2000, seed=SEED):
-    # remuestrea EVENTOS enteros (cards), no apuestas. dos peleas de la misma
-    # noche comparten contexto (mismo dia, mismo mercado), asi que tratarlas como
-    # independientes subestima la varianza. event_ids alineado con profit_placed.
+    """IC95 del PnL total via bootstrap por evento (remuestrea eventos/cards enteros).
+
+    Dos peleas de la misma noche comparten contexto (mismo dia, mismo mercado), asi
+    que tratarlas como independientes subestima la varianza; este bootstrap remuestrea
+    eventos completos en vez de apuestas sueltas.
+
+    Args:
+        profit_placed: array con el profit de las apuestas colocadas.
+        event_ids: array alineado con profit_placed, con el id de evento de cada apuesta.
+        B: cantidad de remuestreos.
+        seed: semilla del generador aleatorio.
+
+    Returns:
+        (ic95_lo, pnl_total, ic95_hi).
+    """
     x = np.asarray(profit_placed, float)
     ev = np.asarray(event_ids)
     if len(x) == 0:
@@ -168,8 +262,16 @@ def bootstrap_event(profit_placed, event_ids, B=2000, seed=SEED):
 
 
 def bootstrap_mean(x, B=4000, seed=SEED):
-    # bootstrap de la MEDIA de un vector (clv_prob, clv_ev, lifts).
-    # devuelve (media, ic_lo, ic_hi).
+    """Bootstrap iid de la MEDIA de un vector (clv_prob, clv_ev, lifts, etc.).
+
+    Args:
+        x: array de valores (los NaN se descartan).
+        B: cantidad de remuestreos.
+        seed: semilla del generador aleatorio.
+
+    Returns:
+        (media, ic95_lo, ic95_hi).
+    """
     x = np.asarray(x, float)
     x = x[np.isfinite(x)]
     n = len(x)
@@ -181,6 +283,15 @@ def bootstrap_mean(x, B=4000, seed=SEED):
 
 
 def verdict(lo, hi):
+    """Traduce un intervalo de confianza en un veredicto de significancia legible.
+
+    Args:
+        lo: extremo inferior del IC.
+        hi: extremo superior del IC.
+
+    Returns:
+        "significativo" si el IC no cruza el cero, "no distinguible de 0" si lo cruza.
+    """
     return "significativo" if (lo > 0 or hi < 0) else "no distinguible de 0"
 
 
@@ -197,8 +308,22 @@ CRITERIA = {
 
 
 def search_strategies(p, X, y_real, mask=None, slippage=0.0):
-    # corre toda la grilla sobre un tramo (mask) y devuelve la tabla de metricas.
-    # no elige nada: solo mide. pensada para correr sobre seleccion una sola vez.
+    """Corre toda la grilla de estrategias (`GRID`) sobre un tramo y mide cada una.
+
+    No elige nada, solo mide: pensada para correr sobre el tramo de seleccion una
+    sola vez (`select_best` hace la eleccion despues, sobre esta tabla).
+
+    Args:
+        p: array con la probabilidad calibrada de que gane f1.
+        X: DataFrame con las features y columnas de odds.
+        y_real: array con el resultado real (1 si gano f1).
+        mask: array booleano opcional para restringir el tramo evaluado (ej. seleccion).
+        slippage: ver `_effective_implied`.
+
+    Returns:
+        DataFrame con una fila por combinacion de (line, edge, min_hist, stake) y sus
+        metricas (bets, pnl, roi, drawdown, pnl_dd, sharpe).
+    """
     rows = []
     for line, edge, mat, stake in GRID:
         placed, st, profit = run_strategy(p, X, y_real, line=line, edge=edge, stake=stake,
@@ -218,8 +343,20 @@ def search_strategies(p, X, y_real, mask=None, slippage=0.0):
 
 
 def select_best(sel, by="pnl", min_bets=30):
-    # filtra estrategias con pocas apuestas y devuelve la mejor segun el criterio.
-    # roi y sharpe se inflan con muestras chicas, por eso el gate min_bets importa.
+    """Elige la mejor fila de una tabla de `search_strategies` segun un criterio, con un gate de tamano de muestra.
+
+    Args:
+        sel: DataFrame devuelto por `search_strategies`.
+        by: criterio de ranking, una clave de `CRITERIA` ("pnl", "roi", "pnl_dd", "sharpe").
+        min_bets: cantidad minima de apuestas para que una estrategia sea elegible
+            (roi y sharpe se inflan con muestras chicas, por eso el gate importa).
+
+    Returns:
+        La fila (pandas Series) de la estrategia elegida.
+
+    Raises:
+        ValueError: si `by` no es un criterio valido, o si ninguna estrategia supera el gate.
+    """
     if by not in CRITERIA:
         raise ValueError(f"criterio desconocido: {by}. validos: {list(CRITERIA)}")
     col = CRITERIA[by]
@@ -231,8 +368,23 @@ def select_best(sel, by="pnl", min_bets=30):
 
 def evaluate_confirmation(best, p, X, y_real, mask, label="confirmacion",
                           boot="iid", slippage=0.0):
-    # evalua UNA estrategia ya fijada sobre el tramo de confirmacion.
-    # boot: "iid" (original) o "block" (respeta estructura temporal, mas honesto).
+    """Evalua UNA estrategia ya fijada sobre un tramo de confirmacion, con IC del PnL.
+
+    Args:
+        best: fila con los parametros de la estrategia (line, edge, stake, min_hist),
+            tal como la devuelve `select_best`.
+        p: array con la probabilidad calibrada de que gane f1.
+        X: DataFrame con las features y columnas de odds.
+        y_real: array con el resultado real (1 si gano f1).
+        mask: array booleano que marca el tramo de confirmacion.
+        label: etiqueta para los prints de progreso.
+        boot: "iid" (bootstrap original) o "block" (respeta estructura temporal, mas honesto).
+        slippage: ver `_effective_implied`.
+
+    Returns:
+        Dict con la estrategia, sus metricas (bets, pnl, roi, drawdown) y el IC95 del
+        PnL con su veredicto de significancia.
+    """
     placed, st, profit = run_strategy(p, X, y_real, line=best.line, edge=float(best.edge),
                                       stake=best.stake, min_prior_fights=int(best.min_hist),
                                       slippage=slippage, mask=mask)
@@ -256,8 +408,29 @@ def evaluate_confirmation(best, p, X, y_real, mask, label="confirmacion",
 
 def bet_table(p, X, line="open", edge=0.0, overround_max=1.20, stake="flat",
               kelly_frac=0.25, min_prior_fights=0, slippage=0.0, mask=None):
-    # reproduce la seleccion de run_strategy pero devuelve un DataFrame POR APUESTA
-    # con el lado elegido y las columnas de CLV. solo tiene sentido con line="open".
+    """Reproduce la seleccion de `run_strategy` pero devuelve un DataFrame por apuesta con las columnas de CLV.
+
+    Solo tiene sentido con line="open" (compara la apertura contra el cierre real).
+
+    Args:
+        p: array con la probabilidad calibrada de que gane f1.
+        X: DataFrame con las features y columnas de odds (open y close).
+        line: cuota de referencia para elegir el lado (ver `run_strategy`).
+        edge: EV minimo requerido para colocar la apuesta.
+        overround_max: overround maximo tolerado del mercado.
+        stake: "flat" o "kelly" -- solo afecta que apuestas quedan filtradas por
+            stake > 0, la columna de stake en si no se calcula aca.
+        kelly_frac: fraccion de kelly a usar cuando stake="kelly".
+        min_prior_fights: peleas previas minimas de ambos peleadores (filtro de madurez).
+        slippage: ver `_effective_implied`.
+        mask: array booleano opcional para restringir sobre que filas se puede apostar.
+
+    Returns:
+        (df, n_placed): DataFrame con una fila por apuesta colocada que ademas tiene
+        datos de cierre (side, ip_open/close, dec_open, q_open/close, clv_ev, clv_prob,
+        beat_close, is_underdog), y la cantidad total de apuestas colocadas (incluidas
+        las que se descartan del DataFrame por no tener datos de cierre).
+    """
     ip1, ip2 = _effective_implied(X, line, slippage)
     over = ip1 + ip2
     ok = np.isfinite(ip1) & np.isfinite(ip2) & (ip1 > 0) & (ip2 > 0) & (over >= 1.0) & (over <= overround_max)
@@ -307,7 +480,17 @@ def bet_table(p, X, line="open", edge=0.0, overround_max=1.20, stake="flat",
 
 
 def clv_summary(bets, seed=SEED):
-    # resumen de CLV con test de significancia por bootstrap de la media de clv_ev.
+    """Resumen de CLV de una tabla de apuestas, con test de significancia por bootstrap de la media de clv_ev.
+
+    Args:
+        bets: DataFrame de apuestas devuelto por `bet_table` (necesita las columnas
+            clv_ev, clv_prob, beat_close).
+        seed: semilla del bootstrap.
+
+    Returns:
+        Dict con n, clv_ev_mean, su IC95 y veredicto de significancia, ademas de
+        beat_close_pct y clv_prob_mean como contexto.
+    """
     n = len(bets)
     if n == 0:
         return {"n": 0, "clv_ev_mean": float("nan"), "ic95_lo": float("nan"),
@@ -324,18 +507,16 @@ def clv_summary(bets, seed=SEED):
     }
 
 
-def clv_breakdown(bets, by, seed=SEED):
-    out = []
-    for key, g in bets.groupby(by):
-        row = {by: key}
-        row.update(clv_summary(g, seed=seed))
-        out.append(row)
-    return pd.DataFrame(out)
-
-
 def beat_close_test(bets):
-    # test binomial de beat_close contra 0.5 (azar). robusto a outliers.
-    # devuelve p two-sided (conservador) y p direccional (greater).
+    """Test binomial de la tasa de `beat_close` contra 0.5 (azar). Robusto a outliers.
+
+    Args:
+        bets: DataFrame de apuestas devuelto por `bet_table` (necesita la columna beat_close).
+
+    Returns:
+        Dict con k (aciertos), n, rate, p-valor two-sided (conservador) y direccional
+        (greater), IC95 de la proporcion, y si es significativo al 5%.
+    """
     n = len(bets)
     if n == 0:
         return {"metric": "beat_close", "k": 0, "n": 0, "rate": float("nan"),
@@ -355,8 +536,18 @@ def beat_close_test(bets):
 
 
 def clv_prob_test(bets, seed=SEED):
-    # bootstrap de la media de clv_prob (movimiento de prob justa a favor).
-    # mas estable que clv_ev: acotada en [-1,1], sin las colas de los underdogs.
+    """Bootstrap de la media de `clv_prob` (movimiento de la probabilidad justa a favor).
+
+    Mas estable que `clv_summary`/clv_ev: clv_prob esta acotada en [-1, 1] y no tiene
+    las colas largas que generan los underdogs en unidades de cuota.
+
+    Args:
+        bets: DataFrame de apuestas devuelto por `bet_table` (necesita la columna clv_prob).
+        seed: semilla del bootstrap.
+
+    Returns:
+        Dict con n, mean, IC95 y veredicto de significancia.
+    """
     n = len(bets)
     if n == 0:
         return {"metric": "clv_prob", "n": 0, "mean": float("nan"),
@@ -371,9 +562,22 @@ def clv_prob_test(bets, seed=SEED):
 # comparacion contra el baseline del mercado
 
 def universe(X, overround_max=1.20, min_prior_fights=0, mask=None):
-    # peleas elegibles: pasan overround y madurez pero SIN filtro de EV.
-    # son todas las que el modelo podria apostar, sin importar su prediccion.
-    # devuelve una fila por lado (f1 y f2) de cada pelea elegible.
+    """Universo de peleas elegibles para apostar, SIN el filtro de EV.
+
+    Son todas las peleas (y ambos lados) que pasan overround y madurez, sin importar
+    lo que haya predicho el modelo -- el baseline contra el que se mide el lift real
+    del modelo en `baseline_vs_model`.
+
+    Args:
+        X: DataFrame con las features y columnas de odds (open y close).
+        overround_max: overround maximo tolerado del mercado.
+        min_prior_fights: peleas previas minimas de ambos peleadores (filtro de madurez).
+        mask: array booleano opcional para restringir el universo.
+
+    Returns:
+        DataFrame con una fila por lado (f1 y f2) de cada pelea elegible, con sus
+        columnas de precio y clv_prob/beat_close respecto al cierre real.
+    """
     ip1o = X["f1_implied_prob_open"].to_numpy()
     ip2o = X["f2_implied_prob_open"].to_numpy()
     ip1c = X["f1_implied_prob_close"].to_numpy()
@@ -408,8 +612,17 @@ def universe(X, overround_max=1.20, min_prior_fights=0, mask=None):
 
 
 def _chi2_two_props(k1, n1, k2, n2):
-    # compara dos proporciones con chi2. si la tabla es degenerada (alguna celda en
-    # cero o muestra vacia) chi2 no esta definido: cae a un test exacto de fisher.
+    """Compara dos proporciones con un test chi2 (cae a Fisher exacto si la tabla es degenerada).
+
+    Args:
+        k1: aciertos del grupo 1.
+        n1: tamano del grupo 1.
+        k2: aciertos del grupo 2.
+        n2: tamano del grupo 2.
+
+    Returns:
+        (p_valor, es_significativo_al_5pct). (nan, False) si algun grupo esta vacio.
+    """
     if n1 == 0 or n2 == 0:
         return float("nan"), False
     tabla = np.array([[k1, n1 - k1], [k2, n2 - k2]])
@@ -421,8 +634,20 @@ def _chi2_two_props(k1, n1, k2, n2):
 
 
 def _bootstrap_lift(model_vals, base_vals, B=4000, seed=SEED):
-    # bootstrap del lift (media_modelo - media_baseline) de clv_prob por subgrupo.
-    # da un IC95 del lift, no solo un p-valor. resampleo independiente en cada grupo.
+    """Bootstrap del lift (media_modelo - media_baseline) entre dos muestras, con IC95.
+
+    Remuestrea cada muestra por separado (no pareado), da un IC del lift en vez de
+    solo un p-valor.
+
+    Args:
+        model_vals: array de valores del grupo "modelo".
+        base_vals: array de valores del grupo "baseline".
+        B: cantidad de remuestreos.
+        seed: semilla del generador aleatorio.
+
+    Returns:
+        (lift, ic95_lo, ic95_hi). (nan, nan, nan) si alguna muestra esta vacia.
+    """
     m = np.asarray(model_vals, float)
     b = np.asarray(base_vals, float)
     m = m[np.isfinite(m)]
@@ -437,9 +662,25 @@ def _bootstrap_lift(model_vals, base_vals, B=4000, seed=SEED):
 
 
 def baseline_vs_model(bets, X, overround_max=1.20, min_prior_fights=0, mask=None, seed=SEED):
-    # compara beat_close y clv_prob del universo elegible vs las apuestas del modelo.
-    # el edge real del modelo es el LIFT sobre el baseline, no el numero absoluto.
-    # incluye p-valor del lift de beat_close (chi2) e IC95 del lift de clv_prob (bootstrap).
+    """Compara beat_close y clv_prob del universo elegible completo contra las apuestas del modelo.
+
+    El edge real del modelo es el LIFT sobre el baseline (universo), no el numero
+    absoluto de beat_close/clv_prob de las apuestas solas. Incluye tanto el lift
+    global como el desglosado por favorito/underdog.
+
+    Args:
+        bets: DataFrame de apuestas devuelto por `bet_table`.
+        X: DataFrame con las features y columnas de odds, usado para construir el universo.
+        overround_max: overround maximo tolerado del mercado.
+        min_prior_fights: peleas previas minimas de ambos peleadores (filtro de madurez).
+        mask: array booleano opcional para restringir el universo.
+        seed: semilla del bootstrap del lift de clv_prob.
+
+    Returns:
+        DataFrame con una fila por grupo ("global", "favorito", "underdog") y las
+        columnas de tamano/tasa de baseline y modelo, el lift de beat_close con su
+        p-valor (chi2), y el lift de clv_prob con su IC95 (bootstrap).
+    """
     univ = universe(X, overround_max=overround_max, min_prior_fights=min_prior_fights, mask=mask)
     rows = []
     for label, mu, mm in [
@@ -469,6 +710,11 @@ def baseline_vs_model(bets, X, overround_max=1.20, min_prior_fights=0, mask=None
 
 
 def print_verdict(res):
+    """Imprime en formato legible el resultado de `baseline_vs_model`.
+
+    Args:
+        res: DataFrame devuelto por `baseline_vs_model`.
+    """
     print("lift de beat_close (modelo vs baseline)")
     cols = ["grupo", "n_baseline", "bc_baseline", "n_modelo", "bc_modelo", "lift_bc", "p_lift_bc", "sig_bc"]
     print(res[cols].to_string(index=False))
@@ -495,7 +741,25 @@ def print_verdict(res):
 
 def run_pnl(oos, best, y_col="winner", target_is_f1=True, boot="block",
             event_col=None, slippage=0.0, mask=None, label="walk-forward"):
-    # corre la estrategia elegida sobre la serie oos y testea el pnl con el bootstrap pedido.
+    """Corre una estrategia ya elegida sobre una serie de predicciones OOS y testea el PnL con bootstrap.
+
+    Args:
+        oos: DataFrame con las predicciones out-of-sample (necesita "p_oos" y las
+            columnas de odds/target).
+        best: dict o fila con los parametros de la estrategia (line, edge, stake, min_hist).
+        y_col: columna de `oos` con el resultado real.
+        target_is_f1: si True, `y_col` ya es "gano f1"; si False, se invierte (1 - y).
+        boot: "block" (respeta estructura temporal), "event" (requiere `event_col`) o "iid".
+        event_col: columna de `oos` con el id de evento, solo se usa si boot="event".
+        slippage: ver `_effective_implied`.
+        mask: array booleano opcional para restringir sobre que filas se puede apostar.
+        label: etiqueta para los prints de progreso y para el campo "label" del resultado.
+
+    Returns:
+        (res, (placed, st, profit)): `res` es un dict con bets, pnl, roi, drawdown,
+        IC95 del PnL y veredicto de significancia; la segunda tupla son los arrays
+        crudos de `run_strategy`, por si el llamador los necesita.
+    """
     p = oos["p_oos"].to_numpy()
     y_real = oos[y_col].to_numpy() if target_is_f1 else (1 - oos[y_col].to_numpy())
     placed, st, profit = run_strategy(p, oos, y_real, line=best["line"], edge=float(best["edge"]),
@@ -518,7 +782,18 @@ def run_pnl(oos, best, y_col="winner", target_is_f1=True, boot="block",
 
 
 def pnl_by_block(oos, best, y_col="winner", target_is_f1=True, slippage=0.0):
-    # pnl por bloque temporal, para ver si el edge es estable o concentrado en una era.
+    """PnL de una estrategia desglosado por bloque de walk-forward, para ver si el edge es estable.
+
+    Args:
+        oos: DataFrame con las predicciones out-of-sample (necesita "wf_block" y "p_oos").
+        best: dict o fila con los parametros de la estrategia (line, edge, stake, min_hist).
+        y_col: columna de `oos` con el resultado real.
+        target_is_f1: si True, `y_col` ya es "gano f1"; si False, se invierte (1 - y).
+        slippage: ver `_effective_implied`.
+
+    Returns:
+        DataFrame con una fila por bloque (peleas, bets, pnl, roi).
+    """
     rows = []
     for b in sorted(oos["wf_block"].unique()):
         m = (oos["wf_block"] == b).to_numpy()
@@ -535,7 +810,22 @@ def pnl_by_block(oos, best, y_col="winner", target_is_f1=True, slippage=0.0):
 
 
 def run_clv(oos, best, y_col="winner", target_is_f1=True, slippage=0.0, mask=None, seed=SEED):
-    # CLV completo sobre la serie oos: resumen, tests robustos y baseline vs modelo.
+    """CLV completo sobre una serie OOS: resumen, tests robustos y comparacion contra el baseline.
+
+    Args:
+        oos: DataFrame con las predicciones out-of-sample (necesita "p_oos" y columnas de odds).
+        best: dict o fila con los parametros de la estrategia (line, edge, stake, min_hist).
+        y_col: columna de `oos` con el resultado real (no se usa directamente aca, se
+            pasa para mantener la misma firma que otras funciones del modulo).
+        target_is_f1: no usado en esta funcion (ver nota de y_col).
+        slippage: ver `_effective_implied`.
+        mask: array booleano opcional para restringir sobre que filas se puede apostar.
+        seed: semilla de los bootstrap internos.
+
+    Returns:
+        (bets, base): la tabla de apuestas de `bet_table` y la comparacion contra el
+        baseline de `baseline_vs_model`. Ademas imprime clv_summary/beat_close_test/clv_prob_test.
+    """
     p = oos["p_oos"].to_numpy()
     bets, n_placed = bet_table(p, oos, line="open", edge=float(best["edge"]), stake=best["stake"],
                                min_prior_fights=int(best["min_hist"]), slippage=slippage, mask=mask)
@@ -553,10 +843,24 @@ def run_clv(oos, best, y_col="winner", target_is_f1=True, slippage=0.0, mask=Non
 # diagnostico) y el resultado se empaqueta para viajar a las conclusiones (Seccion 5).
 
 def run_test_holdout(test_bet, best, y_col="fighter_1_won"):
-    # test_bet: frame de test ya con odds pegadas (add_odds_features) y "p_oos" calculado
-    # con el modelo + calibrador de produccion. corre la estrategia congelada, mide las
-    # 2 metricas primarias (lift de clv_prob global y PnL con bootstrap por bloques) y
-    # junta el contexto (PnL a stake plano, lift por subgrupo favorito/underdog).
+    """Unica pasada de apuestas sobre el test reservado, con la estrategia ya congelada.
+
+    Mide las 2 metricas primarias fijadas de antemano (lift de clv_prob global y PnL
+    con bootstrap por bloques) y junta el contexto (PnL a stake plano, lift por
+    subgrupo favorito/underdog) para las conclusiones finales del proyecto.
+
+    Args:
+        test_bet: DataFrame de test ya con las odds pegadas (`add_odds_features`) y la
+            columna "p_oos" calculada con el modelo + calibrador de produccion.
+        best: dict o fila con los parametros de la estrategia congelada (line, edge,
+            stake, min_hist).
+        y_col: columna de `test_bet` con el resultado real.
+
+    Returns:
+        (bets_test, base_test, results): la tabla de apuestas, la comparacion contra
+        el baseline, y un dict con el resumen empaquetado (n_peleas_test, n_apuestas,
+        clv_prob_lift_global, pnl, pnl_flat, baseline_vs_model).
+    """
     bets_test, n_placed = bet_table(
         test_bet["p_oos"].to_numpy(), test_bet, line="open",
         edge=float(best["edge"]), stake=best["stake"], min_prior_fights=int(best["min_hist"]),
@@ -581,8 +885,15 @@ def run_test_holdout(test_bet, best, y_col="fighter_1_won"):
 
 
 def holdout_verdict_table(results):
-    # tabla de las 2 metricas primarias del veredicto de test, fijadas de antemano
-    # (Seccion 2b): una fila por metrica, con su IC95 y el veredicto de significancia.
+    """Tabla de las 2 metricas primarias del veredicto de test, fijadas de antemano (Seccion 2b).
+
+    Args:
+        results: dict devuelto por `run_test_holdout`.
+
+    Returns:
+        DataFrame indexado por metrica, con valor, IC95 y veredicto de significancia
+        (una fila para el lift de clv_prob, otra para el PnL).
+    """
     cl, pt = results["clv_prob_lift_global"], results["pnl"]
     rows = [
         {"metrica": "lift clv_prob (global, modelo vs baseline)", "valor": cl["lift"],
@@ -594,7 +905,15 @@ def holdout_verdict_table(results):
 
 
 def holdout_stake_comparison(results):
-    # PnL con la estrategia congelada (kelly) vs el chequeo a stake plano, lado a lado.
+    """PnL de test con la estrategia congelada (kelly) vs el chequeo a stake plano, lado a lado.
+
+    Args:
+        results: dict devuelto por `run_test_holdout`.
+
+    Returns:
+        DataFrame indexado por stake ("kelly", "flat") con bets, pnl, roi, drawdown,
+        IC95 y veredicto.
+    """
     cols = ["bets", "pnl", "roi", "drawdown", "ic95_lo", "ic95_hi", "veredicto"]
     rows = [
         {"stake": "kelly", **{c: results["pnl"][c] for c in cols}},
@@ -610,6 +929,20 @@ def holdout_stake_comparison(results):
 # atribuible a la arquitectura y no a que cada una eligio su propia estrategia.
 
 def architecture_summary(oos, best, y_col="fighter_1_won", label=None):
+    """Resumen de accuracy/AUC + PnL/CLV de una arquitectura, con la estrategia ya congelada.
+
+    Args:
+        oos: DataFrame con las predicciones out-of-sample de esa arquitectura
+            (necesita "p_oos" y las columnas de odds/target).
+        best: dict o fila con los parametros de la estrategia congelada (line, edge,
+            stake, min_hist) -- la misma para todas las arquitecturas que se comparan.
+        y_col: columna de `oos` con el resultado real.
+        label: nombre de la arquitectura, para identificar la fila en la tabla comparativa.
+
+    Returns:
+        Dict con modelo, n_peleas, accuracy, roc_auc, apuestas, pnl, roi,
+        pnl_veredicto, clv_prob_lift (y su significancia) y beat_close.
+    """
     p = oos["p_oos"].to_numpy()
     y = oos[y_col].to_numpy()
 
@@ -633,13 +966,25 @@ def architecture_summary(oos, best, y_col="fighter_1_won", label=None):
 # controles de robustez (placebo, slippage, semillas)
 
 def placebo_control(p_real, X, best, n_reps=200, mode="shuffle", seed=SEED):
-    # control negativo: corre el mismo pipeline (bet_table + baseline_vs_model) con
-    # predicciones SIN informacion y mide el lift global de beat_close. si el pipeline
-    # generara lift positivo por construccion (artefacto del filtro de EV), el placebo
-    # tambien daria lift > 0. lo esperable es que el placebo este centrado en 0 y que
-    # el lift real quede afuera de esa distribucion nula.
-    #   mode="shuffle": permuta las p reales (mantiene la distribucion marginal)
-    #   mode="uniform": p ~ U(0,1)
+    """Control negativo: corre el mismo pipeline (bet_table + baseline_vs_model) con predicciones sin informacion.
+
+    Si el pipeline generara lift positivo por construccion (artefacto del filtro de
+    EV), el placebo tambien daria lift > 0. Lo esperable es que el placebo este
+    centrado en 0 y que el lift real quede afuera de esa distribucion nula.
+
+    Args:
+        p_real: array con las probabilidades reales del modelo.
+        X: DataFrame con las features y columnas de odds.
+        best: dict o fila con los parametros de la estrategia (line, edge, stake, min_hist).
+        n_reps: cantidad de repeticiones del control.
+        mode: "shuffle" (permuta las p reales, mantiene la distribucion marginal) o
+            "uniform" (p ~ U(0,1)).
+        seed: semilla del generador aleatorio.
+
+    Returns:
+        (out, lifts): `out` es un dict con n_reps, mode, y la media/IC95 de la
+        distribucion nula del lift de beat_close; `lifts` es el array crudo de lifts.
+    """
     rng = np.random.default_rng(seed)
     p_real = np.asarray(p_real, float)
     lifts = np.empty(n_reps, float)
@@ -666,9 +1011,23 @@ def placebo_control(p_real, X, best, n_reps=200, mode="shuffle", seed=SEED):
 
 
 def slippage_sweep(p, X, y_real, best, slippages=(0.0, 0.25, 0.5, 0.75, 1.0), seed=SEED):
-    # barrido de slippage: cuanto del movimiento apertura->cierre puedo perder antes
-    # de que el edge muera. slippage=0 es apertura pura, slippage=1 es solo el cierre.
-    # mide pnl, roi y el lift de clv_prob en cada nivel. es el edge "ejecutable".
+    """Barrido de slippage: mide cuanto del movimiento apertura->cierre se puede perder antes de que el edge muera.
+
+    slippage=0 es apertura pura, slippage=1 es solo el cierre; mide pnl, roi y el
+    lift de clv_prob en cada nivel -- es el edge "ejecutable" en la practica.
+
+    Args:
+        p: array con la probabilidad calibrada de que gane f1.
+        X: DataFrame con las features y columnas de odds.
+        y_real: array con el resultado real (1 si gano f1).
+        best: dict o fila con los parametros de la estrategia (line, edge, stake, min_hist).
+        slippages: niveles de slippage a barrer, cada uno en [0, 1].
+        seed: semilla de los bootstrap internos (clv_prob_test).
+
+    Returns:
+        DataFrame con una fila por nivel de slippage (bets, pnl, roi, clv_prob y su
+        significancia, beat_close y su significancia).
+    """
     rows = []
     for s in slippages:
         placed, st, profit = run_strategy(p, X, y_real, line=best["line"], edge=float(best["edge"]),
@@ -687,8 +1046,27 @@ def slippage_sweep(p, X, y_real, best, slippages=(0.0, 0.25, 0.5, 0.75, 1.0), se
 
 def seed_stability(df, train_predict_fn, feats, best, walk_forward_predict, run_pnl,
                    seeds=(11, 23, 67, 101, 202), n_blocks=5, boot="block", y_col="winner"):
-    # reentrena el walk-forward con varias semillas y junta el veredicto del pnl.
-    # si la conclusion depende de la semilla, no es robusta. caro: reentrena N veces.
+    """Reentrena el walk-forward con varias semillas y junta el veredicto del PnL de cada una.
+
+    Si la conclusion depende de la semilla, no es robusta. Caro: reentrena N veces
+    (una por semilla).
+
+    Args:
+        df: DataFrame de desarrollo (pre walk-forward), lo que espera `walk_forward_predict`.
+        train_predict_fn: funcion de entrenamiento por bloque (ver `evaluation.walk_forward_predict`).
+        feats: lista de columnas de features.
+        best: dict o fila con los parametros de la estrategia (line, edge, stake, min_hist).
+        walk_forward_predict: la funcion de `evaluation.py` (se pasa como parametro
+            para no importarla dos veces / permitir mockearla).
+        run_pnl: la funcion `run_pnl` de este modulo (idem, se pasa como parametro).
+        seeds: semillas a probar.
+        n_blocks: cantidad de bloques del walk-forward.
+        boot: tipo de bootstrap para el IC del PnL (ver `run_pnl`).
+        y_col: columna con el resultado real.
+
+    Returns:
+        DataFrame con una fila por semilla (bets, pnl, roi, IC95, veredicto).
+    """
     rows = []
     for sd in seeds:
         oos = walk_forward_predict(df, train_predict_fn, feats, n_blocks=n_blocks, seed=sd, verbose=False)
@@ -699,8 +1077,18 @@ def seed_stability(df, train_predict_fn, feats, best, walk_forward_predict, run_
 
 
 def _run_one_seed(args):
-    # worker de un seed para seed_stability_par. usa bootstrap_block (no lo reimplementa)
-    # para el IC del pnl, igual que run_pnl con boot="block".
+    """Worker de una semilla para `seed_stability_par` (pensado para correr en un thread).
+
+    Usa `bootstrap_block` (no lo reimplementa) para el IC del PnL, igual que `run_pnl`
+    con boot="block".
+
+    Args:
+        args: tupla (df_wf, train_predict_fn, wf_feats, best, n_blocks, sd, ci, y_col)
+            -- empaquetada asi para poder mandarla entera a `ThreadPoolExecutor.submit`.
+
+    Returns:
+        Dict con seed, bets, pnl, ic_lo, ic_hi y veredicto.
+    """
     df_wf, train_predict_fn, wf_feats, best, n_blocks, sd, ci, y_col = args
     oos = walk_forward_predict(df_wf, train_predict_fn, wf_feats,
                                n_blocks=n_blocks, seed=sd, verbose=False)
@@ -718,10 +1106,26 @@ def _run_one_seed(args):
 
 def seed_stability_par(df_wf, train_predict_fn, wf_feats, best, seeds,
                        n_blocks=5, ci=95, max_workers=4, y_col="fighter_1_won"):
-    # version paralelizada (threads) de seed_stability: reentrena con varias semillas
-    # a la vez en vez de una por una. para datasets/modelos donde cada walk-forward
-    # tarda minutos, esto hace practico correr muchas mas semillas (ver seeds_100 en
-    # el notebook). usa bootstrap_block para el IC, igual que el resto del modulo.
+    """Version paralelizada (threads) de `seed_stability`: reentrena con varias semillas a la vez.
+
+    Para datasets/modelos donde cada walk-forward tarda minutos, esto hace practico
+    correr muchas mas semillas. Usa `bootstrap_block` para el IC, igual que el resto
+    del modulo.
+
+    Args:
+        df_wf: DataFrame de desarrollo (pre walk-forward).
+        train_predict_fn: funcion de entrenamiento por bloque.
+        wf_feats: lista de columnas de features.
+        best: dict o fila con los parametros de la estrategia (line, edge, stake, min_hist).
+        seeds: iterable de semillas a probar.
+        n_blocks: cantidad de bloques del walk-forward.
+        ci: nivel de confianza del IC del PnL.
+        max_workers: cantidad de threads en paralelo.
+        y_col: columna con el resultado real.
+
+    Returns:
+        DataFrame con una fila por semilla (bets, pnl, IC, veredicto), ordenado por semilla.
+    """
     args = [(df_wf, train_predict_fn, wf_feats, best, n_blocks, int(s), ci, y_col) for s in seeds]
     rows = []
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
@@ -733,18 +1137,32 @@ def seed_stability_par(df_wf, train_predict_fn, wf_feats, best, seeds,
     return pd.DataFrame(rows).sort_values("seed").reset_index(drop=True)
 
 
-def oos_calibration(oos, y_col="winner", bins=10):
-    # la validez del EV depende de que las probabilidades sigan calibradas fuera de
-    # muestra. devuelve los puntos de reliability de p_oos vs el resultado real.
-    return reliability(oos["p_oos"].to_numpy(), oos[y_col].to_numpy(), bins=bins)
-
-
 # graficos
 
 def plot_betting_analysis(best, p_test, Xte, y_real, cut, segment="confirmation",
                           edges=(0.0, 0.02, 0.05, 0.10, 0.15), diag_stake="flat",
                           market_col="f1_market_prob_close", seed=0, title=None, show=True):
-    # cuatro paneles para una estrategia ya elegida. unica fuente de verdad: best.
+    """Figura de 4 paneles para una estrategia ya elegida: ROI vs edge, calibracion, capital y bootstrap del PnL.
+
+    Args:
+        best: dict o fila con los parametros de la estrategia elegida (line, edge,
+            stake, min_hist) -- unica fuente de verdad de la figura.
+        p_test: array con la probabilidad calibrada de que gane f1.
+        Xte: DataFrame con las features y columnas de odds.
+        y_real: array con el resultado real (1 si gano f1).
+        cut: indice (posicion) donde termina seleccion y arranca confirmacion.
+        segment: "confirmation" o "selection" -- que tramo resaltar en el histograma bootstrap.
+        edges: valores de edge minimo a barrer en el panel de ROI vs edge.
+        diag_stake: stake ("flat"/"kelly") a usar solo en el panel diagnostico de ROI vs edge.
+        market_col: columna de `Xte` con la probabilidad de mercado, para el panel de calibracion.
+        seed: semilla del bootstrap del panel de PnL.
+        title: titulo opcional de la figura.
+        show: si True, llama a `plt.show()`.
+
+    Returns:
+        (fig, result): la figura de matplotlib y un dict con el pnl/IC95/veredicto
+        del segmento resaltado.
+    """
     line = best["line"]
     edge = float(best["edge"])
     stake = best["stake"]
@@ -808,6 +1226,16 @@ def plot_betting_analysis(best, p_test, Xte, y_real, cut, segment="confirmation"
 
 
 def plot_clv(bets, seed=0, title="distribucion de clv (apertura vs cierre)"):
+    """Figura de 2 paneles: distribucion de clv_ev por apuesta y bootstrap de su media.
+
+    Args:
+        bets: DataFrame de apuestas devuelto por `bet_table` (necesita la columna clv_ev).
+        seed: semilla del bootstrap.
+        title: titulo de la figura.
+
+    Returns:
+        (fig, s): la figura de matplotlib y el dict de `clv_summary(bets, seed=seed)`.
+    """
     s = clv_summary(bets, seed=seed)
     ev = bets["clv_ev"].to_numpy()
     fig, ax = plt.subplots(1, 2, figsize=(13, 4.5))
@@ -836,7 +1264,15 @@ def plot_clv(bets, seed=0, title="distribucion de clv (apertura vs cierre)"):
 
 
 def plot_slippage_curve(sweep, show=True):
-    # pnl y clv_prob en funcion del slippage. donde cruzan cero esta el limite ejecutable.
+    """Figura de 2 paneles: PnL y clv_prob en funcion del slippage. Donde cruzan cero esta el limite ejecutable.
+
+    Args:
+        sweep: DataFrame devuelto por `slippage_sweep`.
+        show: si True, llama a `plt.show()`.
+
+    Returns:
+        La figura de matplotlib.
+    """
     fig, ax = plt.subplots(1, 2, figsize=(13, 4.5))
     ax[0].plot(sweep["slippage"], sweep["pnl"], "o-", color="tab:purple")
     ax[0].axhline(0, color="gray", ls="--", lw=1)
@@ -854,23 +1290,17 @@ def plot_slippage_curve(sweep, show=True):
     # return fig
 
 
-def plot_pnl_by_block(tbl, show=True):
-    fig, ax = plt.subplots(figsize=(7, 4.5))
-    ax.bar(tbl["bloque"].astype(str), tbl["pnl"], color="tab:purple", alpha=0.8)
-    ax.axhline(0, color="gray", ls="--", lw=1)
-    ax.set_xlabel("bloque temporal")
-    ax.set_ylabel("pnl")
-    ax.set_title("pnl por bloque (estabilidad temporal del edge)")
-    plt.tight_layout()
-    if show:
-        plt.show()
-    return fig
-
-
 def plot_walkforward_lindo(oos, best, y_col="fighter_1_won", drop_block1=True,
                            titulo="Walk-forward: el modelo gana plata"):
-    # version de dos paneles (capital + pnl por bloque) para reportar walk-forward
-    # de un vistazo. antes vivia suelta en el notebook de apuestas; misma logica.
+    """Figura de 2 paneles para reportar el walk-forward de un vistazo: capital acumulado + PnL por bloque.
+
+    Args:
+        oos: DataFrame con las predicciones out-of-sample (necesita "p_oos" y "wf_block").
+        best: dict o fila con los parametros de la estrategia (line, edge, stake, min_hist).
+        y_col: columna de `oos` con el resultado real.
+        drop_block1: si True, descarta el bloque 1 del walk-forward (degenerado, poca historia).
+        titulo: titulo de la figura.
+    """
     d = oos[oos["wf_block"] >= 2].reset_index(drop=True) if drop_block1 else oos.reset_index(drop=True)
     p = d["p_oos"].to_numpy()
     y = d[y_col].to_numpy()
@@ -908,7 +1338,13 @@ def plot_walkforward_lindo(oos, best, y_col="fighter_1_won", drop_block1=True,
 
 
 def plot_placebo(real_lift, null_lifts, show=True):
-    # ubica el lift real contra la distribucion nula del control placebo.
+    """Grafico que ubica el lift real contra la distribucion nula del control placebo.
+
+    Args:
+        real_lift: lift global de beat_close calculado con las predicciones reales.
+        null_lifts: array de lifts de la distribucion nula, devuelto por `placebo_control`.
+        show: si True, llama a `plt.show()`.
+    """
     fig, ax = plt.subplots(figsize=(8, 4.5))
     ax.hist(null_lifts, bins=30, color="tab:gray", alpha=0.8, label="nulo (placebo)")
     ax.axvline(0, color="black", ls="--", lw=1)
